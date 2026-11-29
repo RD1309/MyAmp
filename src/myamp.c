@@ -6,6 +6,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <windowsx.h>
+#include <audioclient.h>
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -24,11 +25,11 @@
 #include "../vendor/miniaudio.h"
 
 #define APP_NAME L"MyAmp"
-#define APP_VERSION L"1.0.13"
+#define APP_VERSION L"1.0.14"
 #define APP_TITLE L"MyAmp " APP_VERSION
 #define APP_ICON_ID 101
 #define MYAMP_COPYDATA_TAG 0x4D59414Du
-#define MYAMP_INSTANCE_MUTEX L"Local\\MyAmp_1_0_13_Instance"
+#define MYAMP_INSTANCE_MUTEX L"Local\\MyAmp_1_0_14_Instance"
 #define MAX_TRACKS 100000
 #define PLAYER_TIMER 1
 #define PLAYER_TIMER_MS 200
@@ -78,6 +79,7 @@ static HFONT g_playerFont;
 static ma_engine g_engine;
 static ma_context g_audioContext;
 static ma_sound g_sound;
+static ISimpleAudioVolume *g_audioSessionVolume;
 static BOOL g_engineReady;
 static BOOL g_audioContextReady;
 static BOOL g_outputIsDefault = TRUE;
@@ -128,6 +130,7 @@ static void invalidate_playlist(void);
 static void update_taskbar_buttons(void);
 static void keep_player_above_playlist(void);
 static void add_paths(const wchar_t **paths, int pathCount, BOOL playFirst);
+static void apply_app_volume(void);
 
 static const COLORREF C_BG = RGB(28, 31, 34);
 static const COLORREF C_PANEL = RGB(12, 17, 18);
@@ -1122,7 +1125,7 @@ static void set_volume_from_x(int x) {
     if (x > g_volumeRect.right) x = g_volumeRect.right;
     g_volume = (float)(x - g_volumeRect.left) / (float)w;
     g_muted = FALSE;
-    ma_engine_set_volume(&g_engine, g_volume);
+    apply_app_volume();
     invalidate_player_rect(g_volumeRect);
     invalidate_player_rect(g_muteRect);
     { RECT r = {g_volumeRect.right, 210, g_volumeRect.right + 90, 250}; invalidate_player_rect(r); }
@@ -1130,7 +1133,7 @@ static void set_volume_from_x(int x) {
 
 static void toggle_mute(void) {
     g_muted = !g_muted;
-    ma_engine_set_volume(&g_engine, g_muted ? 0.0f : g_volume);
+    apply_app_volume();
     invalidate_player_rect(g_muteRect);
 }
 
@@ -1343,6 +1346,54 @@ static void apply_ui_scale(int percent) {
     if (g_playlistView) InvalidateRect(g_playlistView, NULL, FALSE);
 }
 
+static void release_audio_session_volume(void) {
+    if (g_audioSessionVolume) {
+        ISimpleAudioVolume_Release(g_audioSessionVolume);
+        g_audioSessionVolume = NULL;
+    }
+}
+
+static void bind_audio_session_volume(void) {
+#if defined(MA_HAS_WASAPI)
+    /* The MinGW UUID library does not provide IID_ISimpleAudioVolume. */
+    static const IID sessionVolumeId =
+        {0x87CE5498, 0x68D6, 0x44E5, {0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8}};
+    ma_device *device = g_engineReady ? ma_engine_get_device(&g_engine) : NULL;
+    if (device && device->pContext && device->pContext->backend == ma_backend_wasapi &&
+        device->wasapi.pAudioClientPlayback) {
+        ma_IAudioClient_GetService((ma_IAudioClient *)device->wasapi.pAudioClientPlayback,
+                                   &sessionVolumeId,
+                                   (void **)&g_audioSessionVolume);
+    }
+#endif
+}
+
+static void apply_app_volume(void) {
+    if (g_audioSessionVolume) {
+        ISimpleAudioVolume_SetMasterVolume(g_audioSessionVolume, g_volume, NULL);
+        ISimpleAudioVolume_SetMute(g_audioSessionVolume, g_muted, NULL);
+    } else if (g_engineReady) {
+        ma_engine_set_volume(&g_engine, g_muted ? 0.0f : g_volume);
+    }
+}
+
+static void sync_app_volume_from_windows(void) {
+    float volume;
+    BOOL muted;
+    if (!g_audioSessionVolume ||
+        FAILED(ISimpleAudioVolume_GetMasterVolume(g_audioSessionVolume, &volume)) ||
+        FAILED(ISimpleAudioVolume_GetMute(g_audioSessionVolume, &muted))) return;
+    if (volume < 0.0f) volume = 0.0f;
+    if (volume > 1.0f) volume = 1.0f;
+    if (g_volume != volume || g_muted != muted) {
+        g_volume = volume;
+        g_muted = muted;
+        invalidate_player_rect(g_volumeRect);
+        invalidate_player_rect(g_muteRect);
+        { RECT r = {g_volumeRect.right, 210, g_volumeRect.right + 90, 250}; invalidate_player_rect(r); }
+    }
+}
+
 static ma_result init_audio_engine(BOOL useDefault, const ma_device_id *deviceId) {
     ma_engine_config config = ma_engine_config_init();
     config.pContext = &g_audioContext;
@@ -1383,6 +1434,7 @@ static BOOL switch_audio_output(BOOL useDefault, const ma_device_id *deviceId, B
         g_soundReady = FALSE;
     }
     if (g_engineReady) {
+        release_audio_session_volume();
         ma_engine_uninit(&g_engine);
         g_engineReady = FALSE;
     }
@@ -1404,7 +1456,8 @@ static BOOL switch_audio_output(BOOL useDefault, const ma_device_id *deviceId, B
     }
 
     g_engineReady = TRUE;
-    ma_engine_set_volume(&g_engine, g_muted ? 0.0f : g_volume);
+    bind_audio_session_volume();
+    apply_app_volume();
     if (hadSound && g_current >= 0 && g_current < g_trackCount) {
         result = ma_sound_init_from_file_w(&g_engine, g_tracks[g_current].path,
                 MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,
@@ -1602,6 +1655,7 @@ static LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_TIMER:
             check_selected_output();
+            sync_app_volume_from_windows();
             if (g_soundReady && !g_paused && g_repeatMode != REPEAT_SONG && ma_sound_at_end(&g_sound)) advance_next();
             if (g_soundReady && !g_paused) {
                 invalidate_player_rect(g_seekRect);
@@ -1656,6 +1710,7 @@ static LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_CLOSE:
             stop_sound();
+            release_audio_session_volume();
             if (g_engineReady) { ma_engine_uninit(&g_engine); g_engineReady = FALSE; }
             if (g_audioContextReady) { ma_context_uninit(&g_audioContext); g_audioContextReady = FALSE; }
             if (IsWindow(g_playlistWindow)) DestroyWindow(g_playlistWindow);
@@ -2152,7 +2207,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show) {
         return 1;
     }
     g_engineReady = TRUE;
-    ma_engine_set_volume(&g_engine, g_volume);
+    bind_audio_session_volume();
+    apply_app_volume();
     g_playerWindow = CreateWindowExW(WS_EX_APPWINDOW, L"MyAmpPlayer", APP_TITLE,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 570, 327, NULL, NULL, instance, NULL);
@@ -2168,6 +2224,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show) {
         if (IsWindow(g_playlistWindow)) DestroyWindow(g_playlistWindow);
         if (IsWindow(g_playlistOwner)) DestroyWindow(g_playlistOwner);
         if (IsWindow(g_playerWindow)) DestroyWindow(g_playerWindow);
+        release_audio_session_volume();
         if (g_engineReady) ma_engine_uninit(&g_engine);
         if (g_audioContextReady) ma_context_uninit(&g_audioContext);
         if (argv) LocalFree(argv);
@@ -2188,9 +2245,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show) {
     }
     release_taskbar();
     if (g_instanceMutex) { CloseHandle(g_instanceMutex); g_instanceMutex = NULL; }
-    if (g_comReady) CoUninitialize();
+    stop_sound();
+    release_audio_session_volume();
     if (g_engineReady) ma_engine_uninit(&g_engine);
     if (g_audioContextReady) ma_context_uninit(&g_audioContext);
+    if (g_comReady) CoUninitialize();
     for (int i = 0; i < g_trackCount; i++) free_track(&g_tracks[i]);
     free(g_tracks); free(g_history);
     return (int)msg.wParam;
