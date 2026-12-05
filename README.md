@@ -1,5 +1,9 @@
 # MyAmp
 
+MyAmp is available for Windows and as a preview for Ubuntu 26.04 LTS with GNOME.
+See the [Linux installation and build guide](linux/README.md) for the Ubuntu package,
+instructions, and differences from Windows.
+
 A vibecoded compact, portable Windows music player with separate player and playlist windows.
 Focused on minimal system resources during usage.
 

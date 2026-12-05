@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MyAmp
+GenericName=Music Player
+Comment=Play local music files
+Exec=myamp %F
+Icon=io.github.RD1309.MyAmp
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/ogg;audio/x-vorbis+ogg;audio/flac;audio/x-wav;audio/vnd.wave;
+StartupNotify=true

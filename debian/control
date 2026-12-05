@@ -1,0 +1,16 @@
+Source: myamp
+Section: sound
+Priority: optional
+Maintainer: RD1309 <122157559+RD1309@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), meson, pkgconf, libgtk-4-dev, libpulse-dev
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/RD1309/MyAmp
+
+Package: myamp
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: compact local music player
+ MyAmp plays MP3, Ogg Vorbis, WAV and FLAC using a compact player and a
+ separate playlist window. It supports folder imports, shuffle and repeat,
+ selecting an audio output, and desktop media controls through MPRIS.

@@ -1,0 +1,3 @@
+/debian/** text eol=lf
+/linux/** text eol=lf
+/meson.build text eol=lf

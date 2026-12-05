@@ -1,2 +1,9 @@
 /build/
 /MyAmp*.exe
+/obj-*/
+/debian/.debhelper/
+/debian/myamp/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/*.debhelper
+/debian/*.substvars
