@@ -16,7 +16,7 @@ typedef struct {
 
 Track *track_read(const char *path);
 void track_free(gpointer ptr);
-void track_collect(GFile *file, GPtrArray *paths, unsigned depth);
+void track_collect(GFile *file, GPtrArray *paths, unsigned depth, GCancellable *cancel);
 gint track_path_compare(gconstpointer a, gconstpointer b);
 
 #endif

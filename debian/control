@@ -2,7 +2,11 @@ Source: myamp
 Section: sound
 Priority: optional
 Maintainer: RD1309 <122157559+RD1309@users.noreply.github.com>
-Build-Depends: debhelper-compat (= 13), meson, pkgconf, libgtk-4-dev, libpulse-dev
+Build-Depends: debhelper-compat (= 13), meson, pkgconf, libgtk-4-dev, libpulse-dev,
+ python3 <!nocheck>, dbus-daemon <!nocheck>, libglib2.0-bin <!nocheck>, ffmpeg <!nocheck>,
+ xvfb <!nocheck>, xauth <!nocheck>, mutter <!nocheck>, libgl1-mesa-dri <!nocheck>,
+ pulseaudio <!nocheck>, pulseaudio-utils <!nocheck>, pipewire <!nocheck>,
+ pipewire-pulse <!nocheck>, wireplumber <!nocheck>
 Standards-Version: 4.7.2
 Rules-Requires-Root: no
 Homepage: https://github.com/RD1309/MyAmp

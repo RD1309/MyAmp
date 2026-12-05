@@ -18,9 +18,8 @@ typedef struct {
 
 gboolean audio_probe(const char *path, guint *rate, guint *channels, gint64 *duration);
 void audio_vorbis_tags(const char *path, char **title, char **artist);
-gboolean audio_init(void);
 void audio_shutdown(void);
-gboolean audio_load(const char *path, gboolean loop);
+gboolean audio_load(const char *path, gint64 duration, gboolean loop);
 void audio_unload(void);
 gboolean audio_start(void);
 void audio_pause(void);

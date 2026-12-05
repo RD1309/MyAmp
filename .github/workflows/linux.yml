@@ -1,0 +1,34 @@
+name: Ubuntu package
+
+on:
+  pull_request:
+    paths: ['linux/**', 'vendor/**', 'debian/**', 'meson.build', '.github/workflows/linux.yml']
+  push:
+    branches: [main]
+    tags: ['v*-linux*']
+    paths: ['linux/**', 'vendor/**', 'debian/**', 'meson.build', '.github/workflows/linux.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get build-dep -y --no-install-recommends ./
+      - name: Build and test the Debian package
+        run: dpkg-buildpackage -us -uc -b
+      - name: Save tested package
+        uses: actions/upload-artifact@v4
+        with:
+          name: myamp-ubuntu-26.04-amd64
+          path: ../myamp_*_amd64.deb
+          if-no-files-found: error

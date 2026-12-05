@@ -112,6 +112,7 @@ Track *track_read(const char *path)
 void track_free(gpointer ptr)
 {
     Track *track = ptr;
+    if (!track) return;
     g_free(track->path);
     g_free(track->title);
     g_free(track->artist);
@@ -119,12 +120,12 @@ void track_free(gpointer ptr)
     g_free(track);
 }
 
-void track_collect(GFile *file, GPtrArray *paths, unsigned depth)
+void track_collect(GFile *file, GPtrArray *paths, unsigned depth, GCancellable *cancel)
 {
     GFileType type;
     g_autoptr(GFileEnumerator) children = NULL;
     if (depth > 64 || paths->len >= 100000 || !g_file_is_native(file)) return;
-    type = g_file_query_file_type(file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL);
+    type = g_file_query_file_type(file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancel);
     if (type == G_FILE_TYPE_REGULAR || type == G_FILE_TYPE_SYMBOLIC_LINK) {
         g_autofree char *path = g_file_get_path(file);
         if (path && is_audio(path) && g_file_test(path, G_FILE_TEST_IS_REGULAR))
@@ -133,12 +134,12 @@ void track_collect(GFile *file, GPtrArray *paths, unsigned depth)
     }
     if (type != G_FILE_TYPE_DIRECTORY) return;
     children = g_file_enumerate_children(file, G_FILE_ATTRIBUTE_STANDARD_NAME,
-                                        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+                                        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancel, NULL);
     if (!children) return;
     while (paths->len < 100000) {
         GFile *child = NULL;
-        if (!g_file_enumerator_iterate(children, NULL, &child, NULL, NULL) || !child) break;
-        track_collect(child, paths, depth + 1);
+        if (!g_file_enumerator_iterate(children, NULL, &child, cancel, NULL) || !child) break;
+        track_collect(child, paths, depth + 1, cancel);
     }
 }
 
