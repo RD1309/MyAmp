@@ -1,13 +1,60 @@
 # MyAmp
 
-MyAmp is available for Windows and as a preview for Ubuntu 26.04 LTS with GNOME.
-See the [Linux installation and build guide](linux/README.md) for the Ubuntu package,
-instructions, and differences from Windows.
+MyAmp is a compact music player with separate player and playlist windows.
 
-A vibecoded compact, portable Windows music player with separate player and playlist windows.
-Focused on minimal system resources during usage.
+## Windows: download and run
 
-## Playback
+1. [Download MyAmp.exe](https://github.com/RD1309/MyAmp/releases/latest/download/MyAmp.exe) from the latest Windows release.
+2. Save it in a folder of your choice and double-click it to open MyAmp.
+3. Drag songs or folders into the player or playlist window.
+
+MyAmp runs as a single portable file on Windows 10 and 11. You only need the
+steps below if you want to build your own copy from source.
+
+## Windows: build from source
+
+Use the Windows PowerShell that comes with Windows. Zig is the compiler used
+to create the executable. Zig 0.17.1 was used to verify this guide.
+
+1. Open the [latest Windows release](https://github.com/RD1309/MyAmp/releases/latest).
+   Under **Assets**, download **Source code (zip)**. In File Explorer, right-click
+   the ZIP and choose **Extract All**. Open the extracted folder that contains
+   `build.ps1`, `src`, and `vendor`.
+2. Download Zig 0.17.1 from the [official Zig downloads page](https://ziglang.org/download/).
+   In the Windows row, choose **x86_64** for a 64-bit Intel or AMD PC, **x86**
+   for 32-bit Windows, or **aarch64** for a Windows PC with an ARM processor.
+   Extract the entire ZIP and leave `zig.exe` together with its `lib` folder.
+3. In File Explorer, go back to the extracted MyAmp folder. Click the address
+   bar, type `powershell`, and press **Enter**.
+4. Paste this command into PowerShell. Replace the example Zig path with the
+   full path to your extracted `zig.exe`. Keep the quotes around the path, then
+   press **Enter**.
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\build.ps1 -ZigPath "C:\Tools\zig\zig.exe"
+   ```
+
+5. When PowerShell prints **Built**, open the new executable in the MyAmp
+   source folder. For version 1.0.14, the file is named `MyAmp1_0_14.exe`.
+
+The Windows build produces a 32-bit executable for both 32-bit and 64-bit
+Windows on Intel and AMD systems. The executable contains its audio decoders.
+Running it requires neither Zig nor .NET.
+
+### If the build stops
+
+- **Zig was not found** or **unable to find zig installation directory**.
+  Check that the path ends in `zig.exe` and that the `lib` folder is next to it.
+  If needed, extract the full Zig ZIP again.
+- **The build script cannot be found**. Open PowerShell from the folder that
+  contains `build.ps1`, as shown in step 3.
+- **The script is blocked because it came from the internet**. If you got the
+  source from the release linked above and trust it, run
+  `Unblock-File -LiteralPath .\build.ps1` in the MyAmp folder, then repeat
+  step 4. The build command applies its PowerShell policy only to that
+  PowerShell process. [Microsoft’s PowerShell help](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1)
+
+## Playback and playlist
 
 - MP3 and Ogg Vorbis playback; WAV and FLAC are also accepted.
 - Play/pause toggle, Stop, Previous, Next, seek, and volume controls.
@@ -23,14 +70,7 @@ Focused on minimal system resources during usage.
 - The playlist is not saved between launches.
 - Right-click the player to choose a scale from 50% to 200% (the player and playlist scale together) or toggle whether duplicate tracks are allowed. Duplicate tracks are disabled by default at each launch.
 
-The player uses the Windows API for its interface and bundles its decoders. It does not require .NET, an installer, or separately installed audio codecs.
+## Ubuntu GNOME preview
 
-## Build
-
-The project is C and targets a 32-bit Windows executable so it can run on both 32-bit and 64-bit Windows. The build script uses Zig as a compiler; Zig is a build-time tool only and is not included in the app.
-
-```powershell
-./build.ps1 -ZigPath C:\path\to\zig.exe
-```
-
-The output filename includes the version from `src/myamp.c`, for example `MyAmp1_0_11.exe`.
+Ubuntu 26.04 LTS users can [download the Ubuntu preview](https://github.com/RD1309/MyAmp/releases/tag/v1.0.14-linux.1)
+and read the [Linux installation and build guide](linux/README.md).
