@@ -25,11 +25,15 @@ static gboolean current_loaded, shuffle, allow_duplicates, updating, stopped = T
 static gboolean restore_playlist;
 static Repeat repeat = REPEAT_ALL;
 static guint refresh_timer;
+static GQueue imports = G_QUEUE_INIT;
+static GCancellable *import_cancel;
+/* A later transport command takes priority over a pending file-open request. */
+static guint transport_generation;
 
 static void refresh(void);
 static void publish_state(void);
 static void keep_refreshing(void);
-static void next_track(gboolean automatic);
+static void next_track(gboolean start);
 static void add_files(GFile **files, gsize count, gboolean autoplay);
 
 static Track *track_at(guint index)
@@ -49,30 +53,43 @@ static void show_status(const char *text)
     gtk_widget_set_visible(GTK_WIDGET(status_label), text && *text);
 }
 
-static void play_track(Track *track, gboolean remember)
+static void show_track(Track *track, const char *message)
 {
-    if (!track) return;
     current = track;
-    current_loaded = audio_load(track->path, repeat == REPEAT_ONE);
-    stopped = !current_loaded || !audio_start();
-    if (!stopped) {
-        track->played = TRUE;
-        if (remember) {
-            if (history->len >= 2048) g_ptr_array_remove_range(history, 0, 1024);
-            g_ptr_array_add(history, track);
-        }
-    }
-    show_status(stopped ? "Could not start playback. Check the file and audio output." : NULL);
-    gtk_label_set_text(song, track->label);
-    gtk_widget_set_tooltip_text(GTK_WIDGET(song), track->label);
-    {
+    g_autofree char *path = track ? g_filename_display_name(track->path) : NULL;
+    show_status(message);
+    gtk_label_set_text(song, track ? track->label : "No track loaded");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(song), path);
+    if (track) {
         const char *layout = track->channels == 1 ? "mono" : track->channels == 2 ? "stereo" : NULL;
         g_autofree char *channels = layout ? g_strdup(layout) : g_strdup_printf("%u channels", track->channels);
         g_autofree char *line = g_strdup_printf("%u kbps   %s   %u Hz", track->bitrate, channels, track->rate);
         gtk_label_set_text(details, line);
-    }
+    } else gtk_label_set_text(details, "Drop music files or folders here");
     publish_state();
     refresh();
+}
+
+static gboolean select_track(Track *track, gboolean remember, gboolean start)
+{
+    current_loaded = audio_load(track->path, track->duration, repeat == REPEAT_ONE);
+    if (!current_loaded) return FALSE;
+    track->played = TRUE;
+    if (remember && shuffle) {
+        if (history->len >= 2048) g_ptr_array_remove_range(history, 0, 1024);
+        g_ptr_array_add(history, track);
+    }
+    if (start) stopped = !audio_start();
+    show_track(track, start && stopped ? "The audio output is unavailable. Press Play to retry." : NULL);
+    return TRUE;
+}
+
+static void play_track(Track *track)
+{
+    if (track && !select_track(track, TRUE, TRUE)) {
+        stopped = TRUE;
+        show_track(track, "Could not read this file.");
+    }
 }
 
 static void stop_playback(void)
@@ -87,7 +104,7 @@ static void stop_playback(void)
 static void toggle_play(void)
 {
     if (!current_loaded) {
-        play_track(current ? current : track_at(0), TRUE);
+        play_track(current ? current : track_at(0));
     } else {
         AudioStatus status = audio_status();
         if (status.playing) audio_pause();
@@ -114,53 +131,74 @@ static void reset_played(void)
     for (guint i = 0; i < tracks->len; i++) track_at(i)->played = FALSE;
 }
 
-static Track *random_next(void)
+static gboolean advance_random(gboolean start)
 {
-    guint remaining = 0;
-    for (guint i = 0; i < tracks->len; i++) remaining += !track_at(i)->played;
-    if (!remaining && repeat == REPEAT_ALL) {
-        reset_played();
-        remaining = tracks->len;
-    }
-    if (remaining) {
-        guint pick = g_random_int_range(0, remaining);
+    g_autoptr(GPtrArray) choices = g_ptr_array_new();
+    guint rounds = repeat == REPEAT_ALL ? 2 : 1;
+    for (guint round = 0; round < rounds; round++) {
+        if (round) reset_played();
         for (guint i = 0; i < tracks->len; i++) {
             Track *track = track_at(i);
-            if (!track->played && pick-- == 0) return track;
+            if (!track->played) g_ptr_array_add(choices, track);
+        }
+        while (choices->len) {
+            guint pick = g_random_int_range(0, choices->len);
+            Track *track = g_ptr_array_steal_index_fast(choices, pick);
+            if (select_track(track, TRUE, start)) return TRUE;
+            track->played = TRUE;
+            current = track;
         }
     }
-    return NULL;
+    return FALSE;
 }
 
-static void next_track(gboolean automatic)
+static void advance_from(guint index, gboolean start)
 {
-    guint index;
-    Track *next = NULL;
-    if (automatic && repeat == REPEAT_ONE) return;
-    if (shuffle) next = random_next();
-    else if (!current || !g_ptr_array_find(tracks, current, &index)) next = track_at(0);
-    else {
-        next = track_at(index + 1);
-        if (!next && repeat == REPEAT_ALL) next = track_at(0);
+    if (shuffle) {
+        if (advance_random(start)) return;
+    } else {
+        for (guint tried = 0; tried < tracks->len; tried++) {
+            if (index >= tracks->len) {
+                if (repeat != REPEAT_ALL) break;
+                index = 0;
+            }
+            Track *track = track_at(index++);
+            if (select_track(track, TRUE, start)) return;
+            current = track;
+        }
     }
-    if (next) play_track(next, TRUE);
-    else stop_playback();
+    stop_playback();
+    if (current && !current_loaded) show_track(current, "Could not read any of the remaining files.");
+    else if (!current) show_track(NULL, NULL);
 }
 
-static void previous_track(void)
+static void next_track(gboolean start)
+{
+    guint index = 0;
+    if (!shuffle && current && g_ptr_array_find(tracks, current, &index)) index++;
+    advance_from(index, start);
+}
+
+static void previous_track(gboolean start, gboolean rewind_current)
 {
     guint index;
     AudioStatus status = audio_status();
-    if (current_loaded && status.position > 3 * G_USEC_PER_SEC) {
+    if (rewind_current && current_loaded && status.position > 3 * G_USEC_PER_SEC) {
         seek_to(0);
-    } else if (shuffle && history->len > 1) {
-        g_ptr_array_set_size(history, history->len - 1);
-        play_track(g_ptr_array_index(history, history->len - 1), FALSE);
-    } else if (current && g_ptr_array_find(tracks, current, &index)) {
-        if (index) play_track(track_at(index - 1), TRUE);
-        else if (repeat == REPEAT_ALL) play_track(track_at(tracks->len - 1), TRUE);
-        else seek_to(0);
+        return;
     }
+    while (shuffle && history->len > 1) {
+        g_ptr_array_set_size(history, history->len - 1);
+        if (select_track(g_ptr_array_index(history, history->len - 1), FALSE, start)) return;
+    }
+    if (!current || !g_ptr_array_find(tracks, current, &index)) return;
+    for (guint tried = 0; tried < tracks->len; tried++) {
+        if (!index && repeat != REPEAT_ALL) break;
+        index = index ? index - 1 : tracks->len - 1;
+        if (select_track(track_at(index), TRUE, start)) return;
+    }
+    if (rewind_current && current_loaded) seek_to(0);
+    else stop_playback();
 }
 
 static void publish_state(void)
@@ -179,14 +217,11 @@ static void refresh(void)
     g_autofree char *length = NULL;
     g_autofree char *time = NULL;
     if (audio_take_output_lost()) {
+        transport_generation++;
         GAction *output = g_action_map_lookup_action(G_ACTION_MAP(app), "output");
         g_simple_action_set_state(G_SIMPLE_ACTION(output), g_variant_new_string(""));
-        show_status("Audio output disconnected. Playback paused on the system default.");
+        show_status("Audio output disconnected. Press Play to use the system default.");
         publish_state();
-    }
-    if (status.playing && status.ended && repeat != REPEAT_ONE) {
-        next_track(TRUE);
-        return;
     }
     updating = TRUE;
     gtk_widget_set_sensitive(GTK_WIDGET(seek_bar), duration > 0 && current_loaded);
@@ -206,14 +241,15 @@ static void refresh(void)
 
 static gboolean refresh_tick(gpointer unused)
 {
-    gboolean playing = audio_status().playing;
+    AudioStatus status = audio_status();
     (void)unused;
-    if (!playing) {
+    if (!status.playing) {
         refresh_timer = 0;
         refresh();
         return G_SOURCE_REMOVE;
     }
-    refresh();
+    if (status.ended && repeat != REPEAT_ONE) next_track(TRUE);
+    else refresh();
     return G_SOURCE_CONTINUE;
 }
 
@@ -330,10 +366,11 @@ static void player_realized(GtkWidget *widget, gpointer data)
 static void control_clicked(GtkButton *button, gpointer action)
 {
     const char *name = action;
+    if (strcmp(name, "repeat")) transport_generation++;
     if (!strcmp(name, "play")) toggle_play();
     else if (!strcmp(name, "stop")) stop_playback();
-    else if (!strcmp(name, "next")) next_track(FALSE);
-    else if (!strcmp(name, "previous")) previous_track();
+    else if (!strcmp(name, "next")) next_track(TRUE);
+    else if (!strcmp(name, "previous")) previous_track(TRUE, TRUE);
     else if (!strcmp(name, "repeat")) set_repeat((repeat + 1) % 3);
     (void)button;
 }
@@ -399,16 +436,12 @@ static void remove_selected(void)
     }
     update_rows(first);
     if (remove_current) {
-        Track *next = shuffle ? random_next() : following;
-        if (!next && !shuffle && repeat == REPEAT_ALL) next = track_at(0);
-        if (next) play_track(next, TRUE);
-        else {
-            gtk_label_set_text(song, "No track loaded");
-            gtk_widget_set_tooltip_text(GTK_WIDGET(song), NULL);
-            gtk_label_set_text(details, "Drop music files or folders here");
-            publish_state();
-            refresh();
+        if (tracks->len && (following || shuffle || repeat == REPEAT_ALL)) {
+            guint next = 0;
+            if (following && !shuffle) g_ptr_array_find(tracks, following, &next);
+            advance_from(next, TRUE);
         }
+        else show_track(NULL, NULL);
     }
 }
 
@@ -430,7 +463,8 @@ static void activate_track(GtkListView *view, guint position, gpointer data)
 {
     (void)view;
     (void)data;
-    play_track(track_at(position), TRUE);
+    transport_generation++;
+    play_track(track_at(position));
 }
 
 static void reveal_file(Track *track)
@@ -507,31 +541,102 @@ static void row_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpoin
     }
 }
 
-static void add_files(GFile **files, gsize count, gboolean autoplay)
+typedef struct {
+    GPtrArray *files;
+    gboolean autoplay, duplicates;
+    guint generation;
+} Import;
+
+static void free_import(gpointer ptr)
 {
+    Import *batch = ptr;
+    g_ptr_array_unref(batch->files);
+    g_free(batch);
+}
+
+static void read_import(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+    Import *batch = data;
     g_autoptr(GPtrArray) collected = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) result = g_ptr_array_new_with_free_func(track_free);
+    (void)source;
+    for (guint i = 0; i < batch->files->len; i++) {
+        if (g_task_return_error_if_cancelled(task)) return;
+        track_collect(g_ptr_array_index(batch->files, i), collected, 0, cancel);
+    }
+    g_ptr_array_sort(collected, track_path_compare);
+    for (guint i = 0; i < collected->len; i++) {
+        const char *path = g_ptr_array_index(collected, i);
+        if (g_task_return_error_if_cancelled(task)) return;
+        if (!batch->duplicates && i && !strcmp(path, g_ptr_array_index(collected, i - 1))) continue;
+        Track *track = track_read(path);
+        if (track) g_ptr_array_add(result, track);
+    }
+    g_task_return_pointer(task, g_steal_pointer(&result), (GDestroyNotify)g_ptr_array_unref);
+}
+
+static void start_import(void);
+
+static void import_done(GObject *source, GAsyncResult *async, gpointer unused)
+{
+    GTask *task = G_TASK(async);
+    Import *batch = g_task_get_task_data(task);
+    g_autoptr(GPtrArray) result = g_task_propagate_pointer(task, NULL);
     guint first = tracks->len;
     Track *duplicate = NULL, *first_added = NULL;
-    for (gsize i = 0; i < count; i++) track_collect(files[i], collected, 0);
-    g_ptr_array_sort(collected, track_path_compare);
-    for (guint i = 0; i < collected->len && tracks->len < MAX_TRACKS; i++) {
-        const char *path = g_ptr_array_index(collected, i);
-        Track *existing = g_hash_table_lookup(paths, path);
-        Track *track;
-        if (existing && !allow_duplicates) {
+    (void)source;
+    (void)unused;
+    if (!result) return;
+    for (guint i = 0; i < result->len; i++) {
+        Track *track = g_ptr_array_index(result, i);
+        Track *existing = g_hash_table_lookup(paths, track->path);
+        if (existing && !batch->duplicates) {
             if (!duplicate) duplicate = existing;
             continue;
         }
-        track = track_read(path);
-        if (!track) continue;
+        if (tracks->len >= MAX_TRACKS) break;
+        result->pdata[i] = NULL;
         if (!existing) g_hash_table_insert(paths, track->path, track);
         if (!first_added) first_added = track;
         g_ptr_array_add(tracks, track);
     }
     if (tracks->len != first) update_rows(first);
-    if (autoplay && (first_added || duplicate)) play_track(first_added ? first_added : duplicate, TRUE);
+    if (batch->autoplay && batch->generation == transport_generation && (first_added || duplicate))
+        play_track(first_added ? first_added : duplicate);
     else if (!first_added && !duplicate) show_status("No supported local audio files were added.");
     publish_state();
+    g_clear_object(&import_cancel);
+    start_import();
+}
+
+static void start_import(void)
+{
+    Import *batch = g_queue_pop_head(&imports);
+    if (!batch) return;
+    import_cancel = g_cancellable_new();
+    g_autoptr(GTask) task = g_task_new(NULL, import_cancel, import_done, NULL);
+    g_task_set_task_data(task, batch, free_import);
+    g_task_run_in_thread(task, read_import);
+}
+
+static void add_files(GFile **files, gsize count, gboolean autoplay)
+{
+    if (count == 1 && !allow_duplicates && !import_cancel) {
+        g_autofree char *path = g_file_get_path(files[0]);
+        Track *existing = path ? g_hash_table_lookup(paths, path) : NULL;
+        if (existing) {
+            if (autoplay) play_track(existing);
+            return;
+        }
+    }
+    Import *batch = g_new0(Import, 1);
+    batch->files = g_ptr_array_new_with_free_func(g_object_unref);
+    batch->autoplay = autoplay;
+    batch->generation = transport_generation;
+    batch->duplicates = allow_duplicates;
+    for (gsize i = 0; i < count; i++) g_ptr_array_add(batch->files, g_object_ref(files[i]));
+    g_queue_push_tail(&imports, batch);
+    if (!import_cancel) start_import();
 }
 
 static gboolean drop_files(GtkDropTarget *target, const GValue *value, double x, double y, gpointer data)
@@ -811,19 +916,22 @@ static void open_files(GApplication *application, GFile **files, int count, cons
 static void media_command(const char *method, GVariant *args)
 {
     AudioStatus status = audio_status();
+    if (strcmp(method, "OpenUri") && strcmp(method, "Raise")) transport_generation++;
     if (!strcmp(method, "PlayPause")) toggle_play();
     else if (!strcmp(method, "Play") && !status.playing) toggle_play();
     else if (!strcmp(method, "Pause") && status.playing) toggle_play();
     else if (!strcmp(method, "Stop")) stop_playback();
-    else if (!strcmp(method, "Next")) next_track(FALSE);
-    else if (!strcmp(method, "Previous")) previous_track();
+    else if (!strcmp(method, "Next")) next_track(status.playing);
+    else if (!strcmp(method, "Previous")) previous_track(status.playing, FALSE);
     else if (!strcmp(method, "Raise")) gtk_window_present(player);
     else if (!strcmp(method, "Quit")) g_application_quit(G_APPLICATION(app));
     else if (!strcmp(method, "Seek")) {
         gint64 offset;
         g_variant_get(args, "(x)", &offset);
-        if (current && current_loaded)
-            seek_to(status.position + CLAMP(offset, -status.position, current->duration - MIN(status.position, current->duration)));
+        if (current && current_loaded) {
+            if (offset > current->duration - status.position) next_track(status.playing);
+            else seek_to(status.position + MAX(offset, -status.position));
+        }
     } else if (!strcmp(method, "SetPosition")) {
         const char *id;
         gint64 position;
@@ -877,6 +985,9 @@ int main(int argc, char **argv)
     audio_on_change(audio_changed);
     mpris_configure(G_APPLICATION(app), media_command, media_property, media_set);
     result = g_application_run(G_APPLICATION(app), argc, argv);
+    if (import_cancel) g_cancellable_cancel(import_cancel);
+    g_clear_object(&import_cancel);
+    g_queue_clear_full(&imports, free_import);
     if (refresh_timer) g_source_remove(refresh_timer);
     audio_shutdown();
     g_clear_object(&scale_css);

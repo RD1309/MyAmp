@@ -22,6 +22,9 @@ static pa_threaded_mainloop *loop;
 static pa_context *context;
 static pa_stream *stream;
 static char *selected_output;
+static uint32_t routed_sink = PA_INVALID_INDEX;
+static guint route_epoch;
+static gboolean connected;
 static void (*changed)(void);
 static guint notification_id;
 
@@ -75,15 +78,23 @@ void audio_vorbis_tags(const char *path, char **title, char **artist)
     }
 }
 
-static void context_state(pa_context *unused, void *data)
+static void output_disconnected(void);
+
+static void context_state(pa_context *server, void *data)
 {
-    (void)unused;
+    if (connected && !PA_CONTEXT_IS_GOOD(pa_context_get_state(server))) {
+        connected = FALSE;
+        output_disconnected();
+    }
     pa_threaded_mainloop_signal(data, 0);
 }
 
-static void stream_state(pa_stream *unused, void *data)
+static void stream_state(pa_stream *output, void *data)
 {
-    (void)unused;
+    if (connected && !PA_STREAM_IS_GOOD(pa_stream_get_state(output))) {
+        connected = FALSE;
+        output_disconnected();
+    }
     pa_threaded_mainloop_signal(data, 0);
 }
 
@@ -133,7 +144,10 @@ static void stream_volume(pa_context *unused, const pa_sink_input_info *info, in
 static void mixer_changed(pa_context *server, pa_subscription_event_type_t event, uint32_t index, void *data)
 {
     (void)data;
-    if ((event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SERVER && !selected_output)
+    if (event == (PA_SUBSCRIPTION_EVENT_SINK | PA_SUBSCRIPTION_EVENT_REMOVE) && index == routed_sink) {
+        output_disconnected();
+        drop_operation(pa_context_get_server_info(server, move_to_default, NULL));
+    } else if ((event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SERVER && !selected_output)
         drop_operation(pa_context_get_server_info(server, move_to_default, NULL));
     else if ((event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SINK_INPUT &&
         (event & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_CHANGE &&
@@ -151,6 +165,16 @@ static void pause_locked(void)
     }
 }
 
+static void output_disconnected(void)
+{
+    ++route_epoch;
+    routed_sink = PA_INVALID_INDEX;
+    g_clear_pointer(&selected_output, g_free);
+    pause_locked();
+    output_lost = TRUE;
+    notify_change();
+}
+
 static void move_to_default(pa_context *server, const pa_server_info *info, void *unused)
 {
     (void)unused;
@@ -160,26 +184,36 @@ static void move_to_default(pa_context *server, const pa_server_info *info, void
                                                           info->default_sink_name, NULL, NULL));
 }
 
-static void stream_moved(pa_stream *output, void *unused)
+/* The server can move a stream before it reports the old sink's removal. */
+static void check_previous_sink(pa_context *server, const pa_sink_info *info, int end, void *data)
 {
-    (void)unused;
-    if (selected_output && g_strcmp0(pa_stream_get_device_name(output), selected_output) != 0) {
-        g_clear_pointer(&selected_output, g_free);
-        pause_locked();
-        output_lost = TRUE;
-        notify_change();
-        drop_operation(pa_context_get_server_info(context, move_to_default, NULL));
+    (void)info;
+    if (end < 0 && pa_context_errno(server) == PA_ERR_NOENTITY &&
+        GPOINTER_TO_UINT(data) == route_epoch && connected) {
+        output_disconnected();
+        if (stream_ready()) routed_sink = pa_stream_get_device_index(stream);
+        drop_operation(pa_context_get_server_info(server, move_to_default, NULL));
     }
 }
 
-gboolean audio_init(void)
+static void stream_moved(pa_stream *output, void *unused)
+{
+    uint32_t previous = routed_sink;
+    uint32_t target = pa_stream_get_device_index(output);
+    (void)unused;
+    if (selected_output && g_strcmp0(pa_stream_get_device_name(output), selected_output) != 0) {
+        output_disconnected();
+        drop_operation(pa_context_get_server_info(context, move_to_default, NULL));
+    } else if (!selected_output && previous != PA_INVALID_INDEX && previous != target) {
+        drop_operation(pa_context_get_sink_info_by_index(context, previous, check_previous_sink,
+                                                          GUINT_TO_POINTER(route_epoch)));
+    }
+    routed_sink = target;
+}
+
+static gboolean init_engine(void)
 {
     ma_engine_config config = ma_engine_config_init();
-    g_autofree char *default_output = NULL;
-    pa_sample_spec spec = {PA_SAMPLE_FLOAT32NE, RATE, CHANNELS};
-    pa_cvolume initial;
-    pa_buffer_attr buffer = {UINT32_MAX, RATE * CHANNELS * sizeof(float) / 10,
-                             UINT32_MAX, UINT32_MAX, UINT32_MAX};
     if (loop) return TRUE;
     config.noDevice = MA_TRUE;
     config.channels = CHANNELS;
@@ -187,13 +221,52 @@ gboolean audio_init(void)
     if (ma_engine_init(&config, &engine) != MA_SUCCESS) return FALSE;
     engine_ready = TRUE;
     loop = pa_threaded_mainloop_new();
-    if (!loop) goto failed;
-    if (pa_threaded_mainloop_start(loop) < 0) {
-        pa_threaded_mainloop_free(loop);
+    if (!loop || pa_threaded_mainloop_start(loop) < 0) {
+        if (loop) pa_threaded_mainloop_free(loop);
         loop = NULL;
-        goto failed;
+        ma_engine_uninit(&engine);
+        engine_ready = FALSE;
+        return FALSE;
     }
+    return TRUE;
+}
+
+static void close_connection(void)
+{
+    connected = FALSE;
+    routed_sink = PA_INVALID_INDEX;
+    ++route_epoch;
+    if (stream) {
+        pa_stream_set_state_callback(stream, NULL, NULL);
+        pa_stream_set_moved_callback(stream, NULL, NULL);
+        pa_stream_set_write_callback(stream, NULL, NULL);
+        pa_stream_disconnect(stream);
+        pa_stream_unref(stream);
+        stream = NULL;
+    }
+    if (context) {
+        pa_context_set_state_callback(context, NULL, NULL);
+        pa_context_disconnect(context);
+        pa_context_unref(context);
+        context = NULL;
+    }
+}
+
+/* The decoder and its cursor survive loss of the server. Reconnect on demand. */
+static gboolean connect_output(void)
+{
+    g_autofree char *default_output = NULL;
+    pa_sample_spec spec = {PA_SAMPLE_FLOAT32NE, RATE, CHANNELS};
+    pa_cvolume initial;
+    pa_buffer_attr buffer = {UINT32_MAX, RATE * CHANNELS * sizeof(float) / 10,
+                             UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    if (!init_engine()) return FALSE;
     pa_threaded_mainloop_lock(loop);
+    if (connected) {
+        pa_threaded_mainloop_unlock(loop);
+        return TRUE;
+    }
+    close_connection();
     context = pa_context_new(pa_threaded_mainloop_get_api(loop), "MyAmp");
     if (!context) goto unlock_failed;
     pa_context_set_state_callback(context, context_state, loop);
@@ -219,27 +292,30 @@ gboolean audio_init(void)
     }
     pa_context_set_subscribe_callback(context, mixer_changed, NULL);
     drop_operation(pa_context_subscribe(context, PA_SUBSCRIPTION_MASK_SINK_INPUT |
+                                                PA_SUBSCRIPTION_MASK_SINK |
                                                 PA_SUBSCRIPTION_MASK_SERVER, NULL, NULL));
+    routed_sink = pa_stream_get_device_index(stream);
+    connected = TRUE;
     pa_threaded_mainloop_unlock(loop);
     return TRUE;
 
 unlock_failed:
+    close_connection();
     pa_threaded_mainloop_unlock(loop);
-failed:
-    audio_shutdown();
     return FALSE;
 }
 
 void audio_shutdown(void)
 {
     if (loop) {
+        pa_threaded_mainloop_lock(loop);
+        close_connection();
+        pa_threaded_mainloop_unlock(loop);
         pa_threaded_mainloop_stop(loop);
         if (notification_id) {
             g_source_remove(notification_id);
             notification_id = 0;
         }
-        if (stream) pa_stream_unref(stream);
-        if (context) pa_context_unref(context);
         pa_threaded_mainloop_free(loop);
     }
     if (loaded) ma_sound_uninit(&sound);
@@ -251,10 +327,11 @@ void audio_shutdown(void)
     g_clear_pointer(&selected_output, g_free);
 }
 
-gboolean audio_load(const char *path, gboolean repeat)
+gboolean audio_load(const char *path, gint64 duration, gboolean repeat)
 {
     ma_result result;
-    if (!audio_init()) return FALSE;
+    ma_uint64 frames = 0;
+    if (!init_engine()) return FALSE;
     audio_unload();
     result = ma_sound_init_from_file(&engine, path,
              MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION, NULL, NULL, &sound);
@@ -264,6 +341,12 @@ gboolean audio_load(const char *path, gboolean repeat)
     sound_rate = RATE;
     ma_sound_get_data_format(&sound, NULL, NULL, &sound_rate, NULL, 0);
     if (!sound_rate) sound_rate = RATE;
+    /* A streaming Vorbis decoder may not know the length found by the file probe. */
+    ma_sound_get_length_in_pcm_frames(&sound, &frames);
+    if (!frames && duration > 0) {
+        frames = (ma_uint64)(duration * (double)sound_rate / G_USEC_PER_SEC + 0.5);
+        ma_data_source_set_loop_point_in_pcm_frames(ma_sound_get_data_source(&sound), 0, frames);
+    }
     ma_sound_set_looping(&sound, repeat);
     pa_threaded_mainloop_unlock(loop);
     return TRUE;
@@ -271,26 +354,27 @@ gboolean audio_load(const char *path, gboolean repeat)
 
 void audio_unload(void)
 {
-    gboolean was_loaded;
-    if (!loop) return;
+    if (!loaded) return;
     pa_threaded_mainloop_lock(loop);
     pause_locked();
-    was_loaded = loaded;
     loaded = FALSE;
     pa_threaded_mainloop_unlock(loop);
-    if (was_loaded) ma_sound_uninit(&sound);
+    ma_sound_uninit(&sound);
 }
 
 gboolean audio_start(void)
 {
     gboolean started = FALSE;
-    if (!loop) return FALSE;
+    if (!loaded || !connect_output()) return FALSE;
     pa_threaded_mainloop_lock(loop);
     if (loaded && stream_ready()) {
         if (ma_sound_at_end(&sound)) ma_sound_seek_to_pcm_frame(&sound, 0);
         started = ma_sound_start(&sound) == MA_SUCCESS;
         playing = started;
-        if (started) drop_operation(pa_stream_cork(stream, 0, NULL, NULL));
+        if (started) {
+            ++route_epoch;
+            drop_operation(pa_stream_cork(stream, 0, NULL, NULL));
+        }
     }
     pa_threaded_mainloop_unlock(loop);
     return started;
@@ -402,7 +486,7 @@ static void wait_operation(pa_operation *operation)
 GPtrArray *audio_outputs(void)
 {
     GPtrArray *outputs = g_ptr_array_new_with_free_func(output_free);
-    if (!audio_init()) return outputs;
+    if (!connect_output()) return outputs;
     pa_threaded_mainloop_lock(loop);
     wait_operation(pa_context_get_sink_info_list(context, collect_output, outputs));
     pa_threaded_mainloop_unlock(loop);
@@ -428,12 +512,13 @@ gboolean audio_select_output(const char *name)
     g_autofree char *target = NULL;
     char *previous;
     gboolean moved = FALSE;
-    if (!audio_init()) return FALSE;
+    if (!connect_output()) return FALSE;
     pa_threaded_mainloop_lock(loop);
     if (!stream_ready()) goto done;
     if (name) target = g_strdup(name);
     else wait_operation(pa_context_get_server_info(context, get_default, &target));
     if (!target) goto done;
+    ++route_epoch;
     previous = selected_output;
     selected_output = g_strdup(name);
     if (g_strcmp0(pa_stream_get_device_name(stream), target) == 0) moved = TRUE;
