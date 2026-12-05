@@ -25,10 +25,12 @@ jobs:
           sudo apt-get update
           sudo apt-get build-dep -y --no-install-recommends ./
       - name: Build and test the Debian package
-        run: dpkg-buildpackage -us -uc -b
+        run: |
+          dpkg-buildpackage -us -uc -b
+          cp ../myamp_*_amd64.deb .
       - name: Save tested package
         uses: actions/upload-artifact@v4
         with:
           name: myamp-ubuntu-26.04-amd64
-          path: ../myamp_*_amd64.deb
+          path: myamp_*_amd64.deb
           if-no-files-found: error
