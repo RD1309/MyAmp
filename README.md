@@ -35,7 +35,7 @@ to create the executable. Zig 0.17.1 was used to verify this guide.
    ```
 
 5. When PowerShell prints **Built**, open the new executable in the MyAmp
-   source folder. For version 1.0.14, the file is named `MyAmp1_0_14.exe`.
+   source folder. For version 1.0.15, the file is named `MyAmp1_0_15.exe`.
 
 The Windows build produces a 32-bit executable for both 32-bit and 64-bit
 Windows on Intel and AMD systems. The executable contains its audio decoders.
@@ -58,6 +58,7 @@ Running it requires neither Zig nor .NET.
 
 - MP3 and Ogg Vorbis playback; WAV and FLAC are also accepted.
 - Play/pause toggle, Stop, Previous, Next, seek, and volume controls.
+- Right-click the player and choose **Keyboard volume keys also adjust MyAmp** to change its volume with Volume Up and Volume Down, even while minimized. The same keypress still adjusts the Windows master volume. The option starts off each time you launch MyAmp.
 - Shows title/artist tags when available and falls back to the filename. Playlist tooltips show the full path.
 - Displays average bitrate, channel count, sample rate, elapsed time, and duration.
 - Sequential and random playback. One repeat button cycles through repeat-playlist (two dots, the startup state), repeat-current-song (one dot), and repeat-off (no dots). Random mode avoids tracks already played until random is toggled off/on or the playlist cycle ends. Repeat-current stays enabled when you move to another track.

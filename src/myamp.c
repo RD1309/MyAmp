@@ -25,18 +25,20 @@
 #include "../vendor/miniaudio.h"
 
 #define APP_NAME L"MyAmp"
-#define APP_VERSION L"1.0.14"
+#define APP_VERSION L"1.0.15"
 #define APP_TITLE L"MyAmp " APP_VERSION
 #define APP_ICON_ID 101
 #define MYAMP_COPYDATA_TAG 0x4D59414Du
-#define MYAMP_INSTANCE_MUTEX L"Local\\MyAmp_1_0_14_Instance"
+#define MYAMP_INSTANCE_MUTEX L"Local\\MyAmp_1_0_15_Instance"
 #define MAX_TRACKS 100000
 #define PLAYER_TIMER 1
 #define PLAYER_TIMER_MS 200
+#define WM_MYAMP_VOLUME_KEY (WM_APP + 1)
+#define VOLUME_KEY_STEP 0.02f
 #define PLAYLIST_SCROLL_WIDTH 16
 #define PLAYLIST_ROW_HEIGHT 30
 
-enum { IDM_SCALE_50 = 4101, IDM_SCALE_75, IDM_SCALE_100, IDM_SCALE_125, IDM_SCALE_150, IDM_SCALE_200, IDM_ALLOW_DUPLICATES };
+enum { IDM_SCALE_50 = 4101, IDM_SCALE_75, IDM_SCALE_100, IDM_SCALE_125, IDM_SCALE_150, IDM_SCALE_200, IDM_ALLOW_DUPLICATES, IDM_VOLUME_KEYS };
 enum { IDM_OUTPUT_DEFAULT = 4299, IDM_OUTPUT_DEVICE_BASE = 4300, MAX_OUTPUT_MENU_DEVICES = 64 };
 enum { IDM_PLAYLIST_REMOVE = 4201, IDM_PLAYLIST_LOCATION };
 
@@ -124,6 +126,8 @@ static int g_playlistTop;
 static int g_playlistFocus = -1;
 static int g_playlistAnchor = -1;
 static HANDLE g_instanceMutex;
+static HANDLE g_volumeKeyThread;
+static DWORD g_volumeKeyThreadId;
 
 static void resize_playlist_view(HWND hwnd);
 static void invalidate_playlist(void);
@@ -1118,17 +1122,21 @@ static void set_seek_from_x(int x) {
     invalidate_player_rect(g_timeRect);
 }
 
-static void set_volume_from_x(int x) {
-    int w = g_volumeRect.right - g_volumeRect.left;
-    if (w <= 0) return;
-    if (x < g_volumeRect.left) x = g_volumeRect.left;
-    if (x > g_volumeRect.right) x = g_volumeRect.right;
-    g_volume = (float)(x - g_volumeRect.left) / (float)w;
+static void set_player_volume(float volume) {
+    if (volume < 0.0f) volume = 0.0f;
+    if (volume > 1.0f) volume = 1.0f;
+    if (g_volume == volume && !g_muted) return;
+    g_volume = volume;
     g_muted = FALSE;
     apply_app_volume();
     invalidate_player_rect(g_volumeRect);
     invalidate_player_rect(g_muteRect);
     { RECT r = {g_volumeRect.right, 210, g_volumeRect.right + 90, 250}; invalidate_player_rect(r); }
+}
+
+static void set_volume_from_x(int x) {
+    int w = g_volumeRect.right - g_volumeRect.left;
+    if (w > 0) set_player_volume((float)(x - g_volumeRect.left) / (float)w);
 }
 
 static void toggle_mute(void) {
@@ -1487,6 +1495,57 @@ static void check_selected_output(void) {
         switch_audio_output(TRUE, NULL, TRUE);
 }
 
+static LRESULT CALLBACK volume_key_hook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
+        DWORD key = ((const KBDLLHOOKSTRUCT *)lp)->vkCode;
+        if (key == VK_VOLUME_UP || key == VK_VOLUME_DOWN)
+            PostMessageW(g_playerWindow, WM_MYAMP_VOLUME_KEY, key, 0);
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+typedef struct VolumeKeyStartup {
+    HANDLE ready;
+    BOOL installed;
+} VolumeKeyStartup;
+
+/* Keep the hook responsive while the player reads files or switches outputs. */
+static DWORD WINAPI volume_key_thread(void *arg) {
+    VolumeKeyStartup *startup = arg;
+    MSG msg;
+    PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+    HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, volume_key_hook, g_instance, 0);
+    startup->installed = hook != NULL;
+    SetEvent(startup->ready);
+    if (!hook) return 0;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        DispatchMessageW(&msg);
+    }
+    UnhookWindowsHookEx(hook);
+    return 0;
+}
+
+static BOOL start_volume_keys(void) {
+    VolumeKeyStartup startup = {CreateEventW(NULL, FALSE, FALSE, NULL), FALSE};
+    if (!startup.ready) return FALSE;
+    HANDLE thread = CreateThread(NULL, 0, volume_key_thread, &startup, 0, &g_volumeKeyThreadId);
+    if (thread) {
+        WaitForSingleObject(startup.ready, INFINITE);
+        if (startup.installed) g_volumeKeyThread = thread;
+        else CloseHandle(thread);
+    }
+    CloseHandle(startup.ready);
+    return startup.installed;
+}
+
+static void stop_volume_keys(void) {
+    if (!g_volumeKeyThread) return;
+    PostThreadMessageW(g_volumeKeyThreadId, WM_QUIT, 0, 0);
+    WaitForSingleObject(g_volumeKeyThread, INFINITE);
+    CloseHandle(g_volumeKeyThread);
+    g_volumeKeyThread = NULL;
+}
+
 static void show_scale_menu(HWND hwnd, LPARAM lp) {
     HMENU menu = CreatePopupMenu(), scaleMenu = CreatePopupMenu(), outputMenu = CreatePopupMenu();
     ma_device_info *outputDevices = NULL;
@@ -1534,6 +1593,8 @@ static void show_scale_menu(HWND hwnd, LPARAM lp) {
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (g_allowDuplicates ? MF_CHECKED : MF_UNCHECKED),
                 IDM_ALLOW_DUPLICATES, L"Allow duplicates");
+    AppendMenuW(menu, MF_STRING | (g_volumeKeyThread ? MF_CHECKED : MF_UNCHECKED),
+                IDM_VOLUME_KEYS, L"&Keyboard volume keys also adjust MyAmp");
     if (x == -1 && y == -1) {
         RECT window; GetWindowRect(hwnd, &window);
         x = window.left + 24; y = window.top + 48;
@@ -1548,6 +1609,11 @@ static void show_scale_menu(HWND hwnd, LPARAM lp) {
         case IDM_SCALE_150: apply_ui_scale(150); break;
         case IDM_SCALE_200: apply_ui_scale(200); break;
         case IDM_ALLOW_DUPLICATES: g_allowDuplicates = !g_allowDuplicates; break;
+        case IDM_VOLUME_KEYS:
+            if (g_volumeKeyThread) stop_volume_keys();
+            else if (!start_volume_keys())
+                MessageBoxW(hwnd, L"Could not enable the keyboard volume keys.", APP_NAME, MB_ICONERROR | MB_OK);
+            break;
         case IDM_OUTPUT_DEFAULT:
             if (!g_outputIsDefault && !switch_audio_output(TRUE, NULL, FALSE))
                 MessageBoxW(hwnd, L"Could not switch to the Windows default audio output.", APP_NAME, MB_ICONERROR | MB_OK);
@@ -1662,6 +1728,12 @@ static LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 invalidate_player_rect(g_timeRect);
             }
             return 0;
+        case WM_MYAMP_VOLUME_KEY:
+            if (g_volumeKeyThread && (wp == VK_VOLUME_UP || wp == VK_VOLUME_DOWN)) {
+                sync_app_volume_from_windows();
+                set_player_volume(g_volume + (wp == VK_VOLUME_UP ? VOLUME_KEY_STEP : -VOLUME_KEY_STEP));
+            }
+            return 0;
         case WM_COMMAND:
             if (HIWORD(wp) == THBN_CLICKED) {
                 switch (LOWORD(wp)) {
@@ -1718,6 +1790,7 @@ static LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            stop_volume_keys();
             KillTimer(hwnd, PLAYER_TIMER);
             if (g_playerFont) { DeleteObject(g_playerFont); g_playerFont = NULL; }
             PostQuitMessage(0); return 0;
