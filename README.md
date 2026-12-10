@@ -35,7 +35,7 @@ to create the executable. Zig 0.17.1 was used to verify this guide.
    ```
 
 5. When PowerShell prints **Built**, open the new executable in the MyAmp
-   source folder. For version 1.0.15, the file is named `MyAmp1_0_15.exe`.
+   source folder. For version 1.0.17, the file is named `MyAmp1_0_17.exe`.
 
 The Windows build produces a 32-bit executable for both 32-bit and 64-bit
 Windows on Intel and AMD systems. The executable contains its audio decoders.

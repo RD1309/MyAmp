@@ -25,11 +25,11 @@
 #include "../vendor/miniaudio.h"
 
 #define APP_NAME L"MyAmp"
-#define APP_VERSION L"1.0.15"
+#define APP_VERSION L"1.0.17"
 #define APP_TITLE L"MyAmp " APP_VERSION
 #define APP_ICON_ID 101
 #define MYAMP_COPYDATA_TAG 0x4D59414Du
-#define MYAMP_INSTANCE_MUTEX L"Local\\MyAmp_1_0_15_Instance"
+#define MYAMP_INSTANCE_MUTEX L"Local\\MyAmp_1_0_17_Instance"
 #define MAX_TRACKS 100000
 #define PLAYER_TIMER 1
 #define PLAYER_TIMER_MS 200
@@ -82,6 +82,7 @@ static ma_engine g_engine;
 static ma_context g_audioContext;
 static ma_sound g_sound;
 static ISimpleAudioVolume *g_audioSessionVolume;
+static volatile LONG g_audioRerouted;
 static BOOL g_engineReady;
 static BOOL g_audioContextReady;
 static BOOL g_outputIsDefault = TRUE;
@@ -1402,10 +1403,63 @@ static void sync_app_volume_from_windows(void) {
     }
 }
 
+static void audio_device_notification(const ma_device_notification *notification) {
+    if (notification->type == ma_device_notification_type_rerouted) {
+        /* Silence the new output until its session volume has been restored. */
+        ma_engine_set_volume(&g_engine, 0.0f);
+        InterlockedExchange(&g_audioRerouted, 1);
+    }
+}
+
+static void update_audio_session(void) {
+    ma_device *device;
+    ISimpleAudioVolume *newVolume = NULL;
+#if defined(MA_HAS_WASAPI)
+    ma_IAudioClient *audioClient = NULL;
+    static const IID sessionVolumeId =
+        {0x87CE5498, 0x68D6, 0x44E5, {0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8}};
+#endif
+    if (!InterlockedExchange(&g_audioRerouted, 0)) return;
+    device = g_engineReady ? ma_engine_get_device(&g_engine) : NULL;
+    if (!device) return;
+#if defined(MA_HAS_WASAPI)
+    if (device->pContext && device->pContext->backend == ma_backend_wasapi) {
+        ma_mutex_lock(&device->wasapi.rerouteLock);
+        audioClient = (ma_IAudioClient *)device->wasapi.pAudioClientPlayback;
+        if (audioClient) ma_IAudioClient_AddRef(audioClient);
+        ma_mutex_unlock(&device->wasapi.rerouteLock);
+        if (audioClient) {
+            ma_IAudioClient_GetService(audioClient, &sessionVolumeId, (void **)&newVolume);
+            ma_IAudioClient_Release(audioClient);
+        }
+    }
+#endif
+    release_audio_session_volume();
+    g_audioSessionVolume = newVolume;
+    if (g_audioSessionVolume) {
+        ISimpleAudioVolume_SetMasterVolume(g_audioSessionVolume, g_volume, NULL);
+        ISimpleAudioVolume_SetMute(g_audioSessionVolume, g_muted, NULL);
+    }
+#if defined(MA_HAS_WASAPI)
+    if (device->pContext && device->pContext->backend == ma_backend_wasapi) {
+        ma_mutex_lock(&device->wasapi.rerouteLock);
+        if (!InterlockedCompareExchange(&g_audioRerouted, 0, 0) &&
+            audioClient == (ma_IAudioClient *)device->wasapi.pAudioClientPlayback)
+            ma_engine_set_volume(&g_engine, g_audioSessionVolume ? 1.0f : (g_muted ? 0.0f : g_volume));
+        ma_mutex_unlock(&device->wasapi.rerouteLock);
+    } else
+#endif
+    {
+        if (!InterlockedCompareExchange(&g_audioRerouted, 0, 0))
+            ma_engine_set_volume(&g_engine, g_audioSessionVolume ? 1.0f : (g_muted ? 0.0f : g_volume));
+    }
+}
+
 static ma_result init_audio_engine(BOOL useDefault, const ma_device_id *deviceId) {
     ma_engine_config config = ma_engine_config_init();
     config.pContext = &g_audioContext;
     config.pPlaybackDeviceID = useDefault ? NULL : (ma_device_id *)deviceId;
+    config.notificationCallback = audio_device_notification;
     return ma_engine_init(&config, &g_engine);
 }
 
@@ -1721,6 +1775,7 @@ static LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_TIMER:
             check_selected_output();
+            update_audio_session();
             sync_app_volume_from_windows();
             if (g_soundReady && !g_paused && g_repeatMode != REPEAT_SONG && ma_sound_at_end(&g_sound)) advance_next();
             if (g_soundReady && !g_paused) {
@@ -1730,6 +1785,7 @@ static LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_MYAMP_VOLUME_KEY:
             if (g_volumeKeyThread && (wp == VK_VOLUME_UP || wp == VK_VOLUME_DOWN)) {
+                update_audio_session();
                 sync_app_volume_from_windows();
                 set_player_volume(g_volume + (wp == VK_VOLUME_UP ? VOLUME_KEY_STEP : -VOLUME_KEY_STEP));
             }
