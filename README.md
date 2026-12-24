@@ -35,7 +35,7 @@ to create the executable. Zig 0.17.1 was used to verify this guide.
    ```
 
 5. When PowerShell prints **Built**, open the new executable in the MyAmp
-   source folder. For version 1.0.17, the file is named `MyAmp1_0_17.exe`.
+   source folder. For version 1.0.19, the file is named `MyAmp1_0_19.exe`.
 
 The Windows build produces a 32-bit executable for both 32-bit and 64-bit
 Windows on Intel and AMD systems. The executable contains its audio decoders.
@@ -58,6 +58,9 @@ Running it requires neither Zig nor .NET.
 
 - MP3 and Ogg Vorbis playback; WAV and FLAC are also accepted.
 - Play/pause toggle, Stop, Previous, Next, seek, and volume controls.
+- On Windows, standard headset and keyboard media buttons control Play/Pause, Next, and Previous, even while MyAmp is minimized. Windows chooses which player receives the command when several are open.
+- Right-click the player and choose **Audio output** to select headphones or speakers. If that device disconnects, MyAmp pauses and switches to **Windows default**. When you press Play, it tries the selected device again. If it is still unavailable, playback continues on Windows default. Choosing an output yourself cancels the retry.
+- To investigate an audio problem, right-click the player and choose **Enable diagnostic logging** before it happens. Enter `%TEMP%` in File Explorer and look for the newest `MyAmp-*.log`. The log records playback state, track numbers, output changes, volume and mute settings, and mixer connections. Song titles and file paths stay private. Select the option again to stop logging. It starts off each time you launch MyAmp.
 - Right-click the player and choose **Keyboard volume keys also adjust MyAmp** to change its volume with Volume Up and Volume Down, even while minimized. The same keypress still adjusts the Windows master volume. The option starts off each time you launch MyAmp.
 - Shows title/artist tags when available and falls back to the filename. Playlist tooltips show the full path.
 - Displays average bitrate, channel count, sample rate, elapsed time, and duration.

@@ -6,6 +6,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <windowsx.h>
+#include "media_controls.h"
 #include <audioclient.h>
 #include <commctrl.h>
 #include <shellapi.h>
@@ -25,20 +26,21 @@
 #include "../vendor/miniaudio.h"
 
 #define APP_NAME L"MyAmp"
-#define APP_VERSION L"1.0.17"
+#define APP_VERSION L"1.0.19"
 #define APP_TITLE L"MyAmp " APP_VERSION
 #define APP_ICON_ID 101
 #define MYAMP_COPYDATA_TAG 0x4D59414Du
-#define MYAMP_INSTANCE_MUTEX L"Local\\MyAmp_1_0_17_Instance"
+#define MYAMP_INSTANCE_MUTEX L"Local\\MyAmp_1_0_19_Instance"
 #define MAX_TRACKS 100000
 #define PLAYER_TIMER 1
 #define PLAYER_TIMER_MS 200
 #define WM_MYAMP_VOLUME_KEY (WM_APP + 1)
+#define WM_MYAMP_AUDIO_LOG (WM_APP + 3)
 #define VOLUME_KEY_STEP 0.02f
 #define PLAYLIST_SCROLL_WIDTH 16
 #define PLAYLIST_ROW_HEIGHT 30
 
-enum { IDM_SCALE_50 = 4101, IDM_SCALE_75, IDM_SCALE_100, IDM_SCALE_125, IDM_SCALE_150, IDM_SCALE_200, IDM_ALLOW_DUPLICATES, IDM_VOLUME_KEYS };
+enum { IDM_SCALE_50 = 4101, IDM_SCALE_75, IDM_SCALE_100, IDM_SCALE_125, IDM_SCALE_150, IDM_SCALE_200, IDM_ALLOW_DUPLICATES, IDM_VOLUME_KEYS, IDM_DIAGNOSTICS };
 enum { IDM_OUTPUT_DEFAULT = 4299, IDM_OUTPUT_DEVICE_BASE = 4300, MAX_OUTPUT_MENU_DEVICES = 64 };
 enum { IDM_PLAYLIST_REMOVE = 4201, IDM_PLAYLIST_LOCATION };
 
@@ -82,17 +84,21 @@ static ma_engine g_engine;
 static ma_context g_audioContext;
 static ma_sound g_sound;
 static ISimpleAudioVolume *g_audioSessionVolume;
-static volatile LONG g_audioRerouted;
+static volatile LONG g_sessionPending;
+static HANDLE g_logFile;
+static PVOID volatile g_logWindow;
 static BOOL g_engineReady;
 static BOOL g_audioContextReady;
-static BOOL g_outputIsDefault = TRUE;
+/* Fallback plays through Windows default but keeps the selected ID until Play. */
+static enum { OUTPUT_DEFAULT, OUTPUT_SELECTED, OUTPUT_FALLBACK } g_output = OUTPUT_DEFAULT;
 static ma_device_id g_outputDeviceId;
+static ma_uint64 g_resumeFrame;
 static ma_device_id g_menuOutputIds[MAX_OUTPUT_MENU_DEVICES];
 static int g_menuOutputCount;
 static DWORD g_lastOutputCheck;
 static BOOL g_soundReady;
 static BOOL g_comReady;
-static BOOL g_paused;
+static MediaStatus g_playbackStatus = MEDIA_STOPPED;
 static BOOL g_random;
 static BOOL g_playerWasMinimized;
 static BOOL g_restorePlaylistOnRestore;
@@ -136,6 +142,7 @@ static void update_taskbar_buttons(void);
 static void keep_player_above_playlist(void);
 static void add_paths(const wchar_t **paths, int pathCount, BOOL playFirst);
 static void apply_app_volume(void);
+static BOOL prepare_playback_output(void);
 
 static const COLORREF C_BG = RGB(28, 31, 34);
 static const COLORREF C_PANEL = RGB(12, 17, 18);
@@ -554,16 +561,68 @@ static void push_history(int idx) {
     }
 }
 
+/* Only the window thread writes to the log. Each event goes straight to the
+   file so the last completed step is still available if the player hangs. */
+static void log_event(const char *event) {
+    SYSTEMTIME now;
+    char line[256];
+    DWORD written;
+    int length;
+    if (!g_logFile) return;
+    GetLocalTime(&now);
+    length = snprintf(line, sizeof(line),
+        "%04u-%02u-%02u %02u:%02u:%02u.%03u %s | %s track=%d output=%s volume=%d%% mute=%d\r\n",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
+        event, g_playbackStatus == MEDIA_PLAYING ? "playing" : g_playbackStatus == MEDIA_PAUSED ? "paused" : "stopped",
+        g_current + 1, g_output == OUTPUT_SELECTED ? "selected" : g_output == OUTPUT_FALLBACK ? "fallback" : "default",
+        (int)(g_volume * 100 + 0.5f), g_muted);
+    if (length > 0 && (size_t)length < sizeof(line) &&
+        (!WriteFile(g_logFile, line, (DWORD)length, &written, NULL) || written != (DWORD)length)) {
+        InterlockedExchangePointer(&g_logWindow, NULL);
+        CloseHandle(g_logFile);
+        g_logFile = NULL;
+    }
+}
+
+static void close_log(void) {
+    InterlockedExchangePointer(&g_logWindow, NULL);
+    log_event("Logging ended");
+    if (g_logFile) CloseHandle(g_logFile);
+    g_logFile = NULL;
+}
+
+static BOOL open_log(HWND window) {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetTempPathW(ARRAYSIZE(path), path);
+    if (!n || n >= ARRAYSIZE(path) ||
+        swprintf(path + n, ARRAYSIZE(path) - n, L"MyAmp-" APP_VERSION L"-%lu-%lu.log",
+                 GetCurrentProcessId(), GetTickCount()) < 0) return FALSE;
+    g_logFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_logFile == INVALID_HANDLE_VALUE) {
+        g_logFile = NULL;
+        return FALSE;
+    }
+    InterlockedExchangePointer(&g_logWindow, window);
+    log_event("Logging started");
+    return g_logFile != NULL;
+}
+
 static void stop_sound(void) {
+    g_resumeFrame = 0;
+    if (g_output == OUTPUT_FALLBACK) g_output = OUTPUT_DEFAULT;
     if (g_soundReady) {
         ma_sound_stop(&g_sound);
         ma_sound_uninit(&g_sound);
         g_soundReady = FALSE;
     }
-    g_paused = FALSE;
+    if (g_playbackStatus != MEDIA_STOPPED) {
+        g_playbackStatus = MEDIA_STOPPED;
+        log_event("Track closed");
+    }
 }
 
 static void update_player(void) {
+    media_controls_update(g_playerWindow, g_trackCount ? g_playbackStatus : MEDIA_CLOSED);
     if (g_playerWindow) InvalidateRect(g_playerWindow, NULL, FALSE);
     if (g_playlistView) invalidate_playlist();
     update_taskbar_buttons();
@@ -571,14 +630,17 @@ static void update_player(void) {
 
 static void play_track(int idx, BOOL addHistory) {
     ma_result r;
-    if (idx < 0 || idx >= g_trackCount || !g_engineReady) return;
+    if (idx < 0 || idx >= g_trackCount) return;
+    if ((!g_engineReady || g_output == OUTPUT_FALLBACK) && !prepare_playback_output()) return;
     stop_sound();
     g_current = idx;
+    log_event("Opening track");
     g_tracks[idx].played = TRUE;
     r = ma_sound_init_from_file_w(&g_engine, g_tracks[idx].path,
                                   MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,
                                   NULL, NULL, &g_sound);
     if (r != MA_SUCCESS) {
+        log_event("Track open failed");
         update_player();
         MessageBoxW(g_playerWindow, L"This audio file could not be opened.", g_tracks[idx].path, MB_ICONERROR | MB_OK);
         return;
@@ -587,6 +649,8 @@ static void play_track(int idx, BOOL addHistory) {
     ma_sound_set_looping(&g_sound, g_repeatMode == REPEAT_SONG);
     ma_sound_set_volume(&g_sound, 1.0f);
     ma_sound_start(&g_sound);
+    g_playbackStatus = MEDIA_PLAYING;
+    log_event("Track started");
     if (addHistory) push_history(idx);
     rebuild_playlist();
     update_player();
@@ -657,7 +721,7 @@ static void previous_button(void) {
     if (g_soundReady) ma_sound_get_cursor_in_pcm_frames(&g_sound, &cursor);
     if (g_soundReady && g_tracks[g_current].sampleRate && cursor > (ma_uint64)g_tracks[g_current].sampleRate * 3) {
         ma_sound_seek_to_pcm_frame(&g_sound, 0);
-        if (!g_paused) ma_sound_start(&g_sound);
+        if (g_playbackStatus == MEDIA_PLAYING) ma_sound_start(&g_sound);
         update_player();
         return;
     }
@@ -668,7 +732,10 @@ static void previous_button(void) {
     }
     if (g_current > 0) play_track(g_current - 1, TRUE);
     else if (g_repeatMode == REPEAT_PLAYLIST && g_trackCount > 0) play_track(g_trackCount - 1, TRUE);
-    else if (g_soundReady) { ma_sound_seek_to_pcm_frame(&g_sound, 0); ma_sound_start(&g_sound); }
+    else if (g_soundReady) {
+        ma_sound_seek_to_pcm_frame(&g_sound, 0);
+        if (g_playbackStatus == MEDIA_PLAYING) ma_sound_start(&g_sound);
+    }
 }
 
 static void toggle_random(void) {
@@ -690,24 +757,29 @@ static void choose_track(int idx) {
 }
 
 static void play_pause(void) {
+    if (g_playbackStatus == MEDIA_PAUSED && !prepare_playback_output()) return;
     if (!g_soundReady) {
         if (g_current >= 0) play_track(g_current, TRUE);
         else if (g_trackCount > 0) play_track(0, TRUE);
         return;
     }
-    if (g_paused) {
+    if (g_playbackStatus != MEDIA_PLAYING) {
         ma_sound_start(&g_sound);
-        g_paused = FALSE;
+        g_playbackStatus = MEDIA_PLAYING;
     } else {
         ma_sound_stop(&g_sound);
-        g_paused = TRUE;
+        g_playbackStatus = MEDIA_PAUSED;
     }
+    log_event("Play/pause");
     update_player();
 }
 
 static void stop_button(void) {
+    if (g_output == OUTPUT_FALLBACK) g_output = OUTPUT_DEFAULT;
+    g_resumeFrame = 0;
     if (g_soundReady) { ma_sound_stop(&g_sound); ma_sound_seek_to_pcm_frame(&g_sound, 0); }
-    g_paused = TRUE;
+    g_playbackStatus = MEDIA_STOPPED;
+    log_event("Stop");
     update_player();
 }
 
@@ -766,14 +838,14 @@ static void remove_selected(void) {
             int idx = -1;
             if (g_random) idx = choose_random_next();
             else idx = desiredIndex;
-            if (idx >= 0) play_track(idx, TRUE);
+            if (idx >= 0) { play_track(idx, TRUE); return; }
         }
     } else {
         g_current = newCurrent;
         if (g_current >= g_trackCount) g_current = g_trackCount - 1;
         rebuild_playlist();
-        update_player();
     }
+    update_player();
 }
 
 static void open_track_location(int index) {
@@ -955,7 +1027,7 @@ static void draw_button_icon(HDC dc, ButtonId id, BOOL active) {
             ui_draw_line(dc, cx - s, cy - s, cx - s, cy + s, ink, 2); break;
         }
         case BTN_PLAY_PAUSE: {
-            if (g_soundReady && !g_paused) {
+            if (g_playbackStatus == MEDIA_PLAYING) {
                 RECT a = {cx - 9, cy - s, cx - 3, cy + s};
                 RECT b = {cx + 3, cy - s, cx + 9, cy + s};
                 ui_draw_outline_rect(dc, a, ink, 2, 2); ui_draw_outline_rect(dc, b, ink, 2, 2);
@@ -1040,7 +1112,10 @@ static uint32_t current_position_ms(void) {
     ma_uint64 frames = 0;
     ma_uint32 channels = 0, rate = 0;
     ma_format fmt;
-    if (!g_soundReady) return 0;
+    if (!g_soundReady) {
+        if (g_current < 0 || !g_tracks[g_current].sampleRate) return 0;
+        return (uint32_t)(g_resumeFrame * 1000ULL / g_tracks[g_current].sampleRate);
+    }
     ma_sound_get_data_format(&g_sound, &fmt, &channels, &rate, NULL, 0);
     ma_sound_get_cursor_in_pcm_frames(&g_sound, &frames);
     if (rate == 0) return 0;
@@ -1088,7 +1163,7 @@ static void paint_player(HWND hwnd) {
     swprintf(time, 80, L"%s / %s", pos, duration);
     { RECT r = g_timeRect; draw_text(dc, time, r, C_TEXT, DT_RIGHT | DT_VCENTER, g_playerFont); }
     draw_button_icon(dc, BTN_PREV, FALSE);
-    draw_button_icon(dc, BTN_PLAY_PAUSE, g_soundReady && !g_paused);
+    draw_button_icon(dc, BTN_PLAY_PAUSE, g_playbackStatus == MEDIA_PLAYING);
     draw_button_icon(dc, BTN_STOP, FALSE);
     draw_button_icon(dc, BTN_NEXT, FALSE);
     draw_button_icon(dc, BTN_RANDOM, g_random);
@@ -1261,8 +1336,8 @@ static void update_taskbar_buttons(void) {
     if (!g_taskbar || !g_taskbarButtonsAdded || !g_playerWindow) return;
     set_taskbar_button(&g_taskbarButtons[0], TASKBAR_PREVIOUS, THUMB_ICON_PREVIOUS, L"Previous");
     set_taskbar_button(&g_taskbarButtons[1], TASKBAR_PLAY_PAUSE,
-                       (g_soundReady && !g_paused) ? THUMB_ICON_PAUSE : THUMB_ICON_PLAY,
-                       (g_soundReady && !g_paused) ? L"Pause" : L"Play");
+                       (g_playbackStatus == MEDIA_PLAYING) ? THUMB_ICON_PAUSE : THUMB_ICON_PLAY,
+                       (g_playbackStatus == MEDIA_PLAYING) ? L"Pause" : L"Play");
     set_taskbar_button(&g_taskbarButtons[2], TASKBAR_NEXT, THUMB_ICON_NEXT, L"Next");
     ITaskbarList3_ThumbBarUpdateButtons(g_taskbar, g_playerWindow, 3, g_taskbarButtons);
 }
@@ -1286,8 +1361,8 @@ static void add_taskbar_buttons(HWND hwnd) {
     if (FAILED(ITaskbarList3_ThumbBarSetImageList(g_taskbar, hwnd, g_taskbarImageList))) return;
     set_taskbar_button(&g_taskbarButtons[0], TASKBAR_PREVIOUS, THUMB_ICON_PREVIOUS, L"Previous");
     set_taskbar_button(&g_taskbarButtons[1], TASKBAR_PLAY_PAUSE,
-                       (g_soundReady && !g_paused) ? THUMB_ICON_PAUSE : THUMB_ICON_PLAY,
-                       (g_soundReady && !g_paused) ? L"Pause" : L"Play");
+                       (g_playbackStatus == MEDIA_PLAYING) ? THUMB_ICON_PAUSE : THUMB_ICON_PLAY,
+                       (g_playbackStatus == MEDIA_PLAYING) ? L"Pause" : L"Play");
     set_taskbar_button(&g_taskbarButtons[2], TASKBAR_NEXT, THUMB_ICON_NEXT, L"Next");
     hr = ITaskbarList3_ThumbBarAddButtons(g_taskbar, hwnd, 3, g_taskbarButtons);
     g_taskbarButtonsAdded = SUCCEEDED(hr);
@@ -1362,25 +1437,20 @@ static void release_audio_session_volume(void) {
     }
 }
 
-static void bind_audio_session_volume(void) {
-#if defined(MA_HAS_WASAPI)
-    /* The MinGW UUID library does not provide IID_ISimpleAudioVolume. */
-    static const IID sessionVolumeId =
-        {0x87CE5498, 0x68D6, 0x44E5, {0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8}};
-    ma_device *device = g_engineReady ? ma_engine_get_device(&g_engine) : NULL;
-    if (device && device->pContext && device->pContext->backend == ma_backend_wasapi &&
-        device->wasapi.pAudioClientPlayback) {
-        ma_IAudioClient_GetService((ma_IAudioClient *)device->wasapi.pAudioClientPlayback,
-                                   &sessionVolumeId,
-                                   (void **)&g_audioSessionVolume);
-    }
-#endif
+static BOOL session_pending(void) {
+    return InterlockedCompareExchange(&g_sessionPending, 0, 0) != 0;
+}
+
+static BOOL restore_session_volume(ISimpleAudioVolume *session) {
+    return SUCCEEDED(ISimpleAudioVolume_SetMasterVolume(session, g_volume, NULL)) &&
+           SUCCEEDED(ISimpleAudioVolume_SetMute(session, g_muted, NULL));
 }
 
 static void apply_app_volume(void) {
+    /* During a switch the slider updates the desired volume only. */
+    if (session_pending()) return;
     if (g_audioSessionVolume) {
-        ISimpleAudioVolume_SetMasterVolume(g_audioSessionVolume, g_volume, NULL);
-        ISimpleAudioVolume_SetMute(g_audioSessionVolume, g_muted, NULL);
+        if (!restore_session_volume(g_audioSessionVolume)) log_event("Volume update failed");
     } else if (g_engineReady) {
         ma_engine_set_volume(&g_engine, g_muted ? 0.0f : g_volume);
     }
@@ -1389,9 +1459,9 @@ static void apply_app_volume(void) {
 static void sync_app_volume_from_windows(void) {
     float volume;
     BOOL muted;
-    if (!g_audioSessionVolume ||
+    if (session_pending() || !g_audioSessionVolume ||
         FAILED(ISimpleAudioVolume_GetMasterVolume(g_audioSessionVolume, &volume)) ||
-        FAILED(ISimpleAudioVolume_GetMute(g_audioSessionVolume, &muted))) return;
+        FAILED(ISimpleAudioVolume_GetMute(g_audioSessionVolume, &muted)) || session_pending()) return;
     if (volume < 0.0f) volume = 0.0f;
     if (volume > 1.0f) volume = 1.0f;
     if (g_volume != volume || g_muted != muted) {
@@ -1404,63 +1474,87 @@ static void sync_app_volume_from_windows(void) {
 }
 
 static void audio_device_notification(const ma_device_notification *notification) {
+    HWND logWindow;
     if (notification->type == ma_device_notification_type_rerouted) {
-        /* Silence the new output until its session volume has been restored. */
         ma_engine_set_volume(&g_engine, 0.0f);
-        InterlockedExchange(&g_audioRerouted, 1);
+        InterlockedExchange(&g_sessionPending, 1);
     }
+    logWindow = InterlockedCompareExchangePointer(&g_logWindow, NULL, NULL);
+    if (logWindow) PostMessageW(logWindow, WM_MYAMP_AUDIO_LOG, notification->type, 0);
 }
 
+/* The WASAPI reroute notification arrives BEFORE IAudioClient::Start.
+   Calling GetService during Start can deadlock the window, the audio worker
+   and the Windows device callback. Only take a reference to a started client.
+   Use the existing timer to retry if miniaudio is still switching outputs. */
 static void update_audio_session(void) {
     ma_device *device;
-    ISimpleAudioVolume *newVolume = NULL;
+    if (!g_engineReady || !session_pending()) return;
+    device = ma_engine_get_device(&g_engine);
+    if (!device || ma_device_get_state(device) != ma_device_state_started) return;
 #if defined(MA_HAS_WASAPI)
-    ma_IAudioClient *audioClient = NULL;
-    static const IID sessionVolumeId =
-        {0x87CE5498, 0x68D6, 0x44E5, {0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8}};
-#endif
-    if (!InterlockedExchange(&g_audioRerouted, 0)) return;
-    device = g_engineReady ? ma_engine_get_device(&g_engine) : NULL;
-    if (!device) return;
-#if defined(MA_HAS_WASAPI)
-    if (device->pContext && device->pContext->backend == ma_backend_wasapi) {
-        ma_mutex_lock(&device->wasapi.rerouteLock);
-        audioClient = (ma_IAudioClient *)device->wasapi.pAudioClientPlayback;
-        if (audioClient) ma_IAudioClient_AddRef(audioClient);
-        ma_mutex_unlock(&device->wasapi.rerouteLock);
-        if (audioClient) {
-            ma_IAudioClient_GetService(audioClient, &sessionVolumeId, (void **)&newVolume);
-            ma_IAudioClient_Release(audioClient);
+    if (device->pContext->backend == ma_backend_wasapi) {
+        static const IID sessionVolumeId =
+            {0x87CE5498, 0x68D6, 0x44E5, {0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8}};
+        ma_IAudioClient *client = NULL;
+        ISimpleAudioVolume *session = NULL;
+        BOOL current = FALSE;
+        /* miniaudio uses an auto-reset event for its Win32 mutex. */
+        if (WaitForSingleObject(device->wasapi.rerouteLock, 0) != WAIT_OBJECT_0) return;
+        if (ma_device_get_state(device) == ma_device_state_started) {
+            client = (ma_IAudioClient *)device->wasapi.pAudioClientPlayback;
+            if (client) ma_IAudioClient_AddRef(client);
         }
-    }
-#endif
-    release_audio_session_volume();
-    g_audioSessionVolume = newVolume;
-    if (g_audioSessionVolume) {
-        ISimpleAudioVolume_SetMasterVolume(g_audioSessionVolume, g_volume, NULL);
-        ISimpleAudioVolume_SetMute(g_audioSessionVolume, g_muted, NULL);
-    }
-#if defined(MA_HAS_WASAPI)
-    if (device->pContext && device->pContext->backend == ma_backend_wasapi) {
-        ma_mutex_lock(&device->wasapi.rerouteLock);
-        if (!InterlockedCompareExchange(&g_audioRerouted, 0, 0) &&
-            audioClient == (ma_IAudioClient *)device->wasapi.pAudioClientPlayback)
-            ma_engine_set_volume(&g_engine, g_audioSessionVolume ? 1.0f : (g_muted ? 0.0f : g_volume));
         ma_mutex_unlock(&device->wasapi.rerouteLock);
-    } else
-#endif
-    {
-        if (!InterlockedCompareExchange(&g_audioRerouted, 0, 0))
-            ma_engine_set_volume(&g_engine, g_audioSessionVolume ? 1.0f : (g_muted ? 0.0f : g_volume));
+        if (!client) return;
+
+        log_event("Connecting volume control");
+        ma_IAudioClient_GetService(client, &sessionVolumeId, (void **)&session);
+        if (session && !restore_session_volume(session)) {
+            ISimpleAudioVolume_Release(session);
+            session = NULL;
+        }
+
+        /* Another change may have replaced this client during the COM calls. */
+        if (WaitForSingleObject(device->wasapi.rerouteLock, 0) == WAIT_OBJECT_0) {
+            current = ma_device_get_state(device) == ma_device_state_started &&
+                      client == (ma_IAudioClient *)device->wasapi.pAudioClientPlayback;
+            if (current) {
+                ma_engine_set_volume(&g_engine, session ? 1.0f : (g_muted ? 0.0f : g_volume));
+                InterlockedExchange(&g_sessionPending, 0);
+            }
+            ma_mutex_unlock(&device->wasapi.rerouteLock);
+        }
+        ma_IAudioClient_Release(client);
+        if (!current) {
+            if (session) ISimpleAudioVolume_Release(session);
+            log_event("Output changed during volume connection");
+            return;
+        }
+        release_audio_session_volume();
+        g_audioSessionVolume = session;
+        log_event(session ? "Volume control connected" : "Using internal volume control");
+        return;
     }
+#endif
+    InterlockedExchange(&g_sessionPending, 0);
+    apply_app_volume();
 }
 
 static ma_result init_audio_engine(BOOL useDefault, const ma_device_id *deviceId) {
     ma_engine_config config = ma_engine_config_init();
+    ma_result result;
     config.pContext = &g_audioContext;
     config.pPlaybackDeviceID = useDefault ? NULL : (ma_device_id *)deviceId;
     config.notificationCallback = audio_device_notification;
-    return ma_engine_init(&config, &g_engine);
+    result = ma_engine_init(&config, &g_engine);
+    if (result == MA_SUCCESS) {
+        g_engineReady = TRUE;
+        ma_engine_set_volume(&g_engine, 0.0f);
+        InterlockedExchange(&g_sessionPending, 1);
+        update_audio_session();
+    }
+    return result;
 }
 
 static BOOL enumerate_output_devices(ma_device_info **devices, ma_uint32 *count) {
@@ -1474,7 +1568,6 @@ static BOOL enumerate_output_devices(ma_device_info **devices, ma_uint32 *count)
 static BOOL selected_output_is_available(void) {
     ma_device_info *devices = NULL;
     ma_uint32 count = 0, i;
-    if (g_outputIsDefault) return TRUE;
     if (!enumerate_output_devices(&devices, &count)) return TRUE;
     for (i = 0; i < count; i++) {
         if (ma_device_id_equal(&devices[i].id, &g_outputDeviceId)) return TRUE;
@@ -1482,16 +1575,14 @@ static BOOL selected_output_is_available(void) {
     return FALSE;
 }
 
-static BOOL switch_audio_output(BOOL useDefault, const ma_device_id *deviceId, BOOL forcePause) {
-    ma_uint64 positionFrames = 0;
-    ma_uint32 sampleRate = 0, channels = 0;
-    ma_format format;
-    BOOL hadSound = g_soundReady, wasPaused = g_paused;
+static BOOL switch_audio_output(const ma_device_id *deviceId, BOOL outputLost) {
+    BOOL hadSound = g_soundReady || g_playbackStatus == MEDIA_PAUSED;
+    MediaStatus savedStatus = g_playbackStatus;
     ma_result result;
 
-    if (hadSound) {
-        ma_sound_get_data_format(&g_sound, &format, &channels, &sampleRate, NULL, 0);
-        ma_sound_get_cursor_in_pcm_frames(&g_sound, &positionFrames);
+    log_event(outputLost ? "Selected output lost" : "Switching output");
+    if (g_soundReady) {
+        ma_sound_get_cursor_in_pcm_frames(&g_sound, &g_resumeFrame);
         ma_sound_uninit(&g_sound);
         g_soundReady = FALSE;
     }
@@ -1501,25 +1592,27 @@ static BOOL switch_audio_output(BOOL useDefault, const ma_device_id *deviceId, B
         g_engineReady = FALSE;
     }
 
-    g_outputIsDefault = useDefault;
-    if (useDefault) memset(&g_outputDeviceId, 0, sizeof(g_outputDeviceId));
-    else g_outputDeviceId = *deviceId;
-    result = init_audio_engine(g_outputIsDefault, &g_outputDeviceId);
-    if (result != MA_SUCCESS && !g_outputIsDefault) {
-        g_outputIsDefault = TRUE;
-        memset(&g_outputDeviceId, 0, sizeof(g_outputDeviceId));
+    if (outputLost && savedStatus == MEDIA_PLAYING) savedStatus = MEDIA_PAUSED;
+    if (deviceId) {
+        g_outputDeviceId = *deviceId;
+        g_output = OUTPUT_SELECTED;
+    } else {
+        g_output = outputLost && savedStatus == MEDIA_PAUSED ? OUTPUT_FALLBACK : OUTPUT_DEFAULT;
+    }
+    result = init_audio_engine(deviceId == NULL, &g_outputDeviceId);
+    if (result != MA_SUCCESS && deviceId) {
+        log_event("Selected output failed, trying default");
+        g_output = OUTPUT_DEFAULT;
         result = init_audio_engine(TRUE, NULL);
-        forcePause = TRUE;
+        if (savedStatus == MEDIA_PLAYING) savedStatus = MEDIA_PAUSED;
     }
     if (result != MA_SUCCESS) {
-        g_paused = TRUE;
+        g_playbackStatus = savedStatus == MEDIA_PLAYING ? MEDIA_PAUSED : savedStatus;
+        log_event("Output failed");
         update_player();
         return FALSE;
     }
 
-    g_engineReady = TRUE;
-    bind_audio_session_volume();
-    apply_app_volume();
     if (hadSound && g_current >= 0 && g_current < g_trackCount) {
         result = ma_sound_init_from_file_w(&g_engine, g_tracks[g_current].path,
                 MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,
@@ -1528,25 +1621,48 @@ static BOOL switch_audio_output(BOOL useDefault, const ma_device_id *deviceId, B
             g_soundReady = TRUE;
             ma_sound_set_looping(&g_sound, g_repeatMode == REPEAT_SONG);
             ma_sound_set_volume(&g_sound, 1.0f);
-            if (sampleRate != 0) ma_sound_seek_to_pcm_frame(&g_sound, positionFrames);
-            g_paused = wasPaused || forcePause;
-            if (!g_paused) ma_sound_start(&g_sound);
+            if (g_resumeFrame) ma_sound_seek_to_pcm_frame(&g_sound, g_resumeFrame);
+            g_resumeFrame = 0;
+            g_playbackStatus = savedStatus;
+            if (g_playbackStatus == MEDIA_PLAYING) ma_sound_start(&g_sound);
         } else {
-            g_paused = TRUE;
+            g_playbackStatus = MEDIA_STOPPED;
         }
     } else {
-        g_paused = wasPaused || forcePause;
+        g_playbackStatus = MEDIA_STOPPED;
     }
+    log_event("Output switched");
     update_player();
+    return TRUE;
+}
+
+static BOOL prepare_playback_output(void) {
+    if (g_output != OUTPUT_DEFAULT) {
+        BOOL available = selected_output_is_available();
+        if (g_output == OUTPUT_FALLBACK) {
+            if (available) {
+                log_event("Retrying previous output on Play");
+                return switch_audio_output(&g_outputDeviceId, FALSE);
+            }
+            log_event("Previous output unavailable on Play");
+            g_output = OUTPUT_DEFAULT;
+        } else if (!available) {
+            /* Play arrived before the normal device check detected the loss. */
+            return switch_audio_output(NULL, FALSE);
+        }
+    }
+    if (!g_engineReady) return switch_audio_output(NULL, FALSE);
+    if (ma_device_get_state(ma_engine_get_device(&g_engine)) == ma_device_state_stopped)
+        return switch_audio_output(g_output == OUTPUT_SELECTED ? &g_outputDeviceId : NULL, FALSE);
     return TRUE;
 }
 
 static void check_selected_output(void) {
     DWORD now = GetTickCount();
-    if (g_outputIsDefault || (DWORD)(now - g_lastOutputCheck) < 1500) return;
+    if (g_output != OUTPUT_SELECTED || (DWORD)(now - g_lastOutputCheck) < 1500) return;
     g_lastOutputCheck = now;
     if (!selected_output_is_available())
-        switch_audio_output(TRUE, NULL, TRUE);
+        switch_audio_output(NULL, TRUE);
 }
 
 static LRESULT CALLBACK volume_key_hook(int code, WPARAM wp, LPARAM lp) {
@@ -1625,7 +1741,7 @@ static void show_scale_menu(HWND hwnd, LPARAM lp) {
     if (!AppendMenuW(menu, MF_POPUP, (UINT_PTR)scaleMenu, L"Scale")) {
         DestroyMenu(scaleMenu); DestroyMenu(outputMenu); DestroyMenu(menu); return;
     }
-    AppendMenuW(outputMenu, MF_STRING | (g_outputIsDefault ? MF_CHECKED : MF_UNCHECKED),
+    AppendMenuW(outputMenu, MF_STRING | (g_output != OUTPUT_SELECTED ? MF_CHECKED : MF_UNCHECKED),
                 IDM_OUTPUT_DEFAULT, L"Windows default");
     g_menuOutputCount = 0;
     if (enumerate_output_devices(&outputDevices, &outputCount)) {
@@ -1637,7 +1753,7 @@ static void show_scale_menu(HWND hwnd, LPARAM lp) {
                 lstrcpynW(deviceName, L"Audio output", (int)(sizeof(deviceName) / sizeof(deviceName[0])));
             g_menuOutputIds[g_menuOutputCount] = outputDevices[i].id;
             AppendMenuW(outputMenu, MF_STRING |
-                        ((!g_outputIsDefault && ma_device_id_equal(&g_outputDeviceId, &outputDevices[i].id)) ? MF_CHECKED : MF_UNCHECKED),
+                        ((g_output == OUTPUT_SELECTED && ma_device_id_equal(&g_outputDeviceId, &outputDevices[i].id)) ? MF_CHECKED : MF_UNCHECKED),
                         commandId, deviceName);
             g_menuOutputCount++;
         }
@@ -1649,6 +1765,8 @@ static void show_scale_menu(HWND hwnd, LPARAM lp) {
                 IDM_ALLOW_DUPLICATES, L"Allow duplicates");
     AppendMenuW(menu, MF_STRING | (g_volumeKeyThread ? MF_CHECKED : MF_UNCHECKED),
                 IDM_VOLUME_KEYS, L"&Keyboard volume keys also adjust MyAmp");
+    AppendMenuW(menu, MF_STRING | (g_logFile ? MF_CHECKED : MF_UNCHECKED),
+                IDM_DIAGNOSTICS, L"Enable &diagnostic logging");
     if (x == -1 && y == -1) {
         RECT window; GetWindowRect(hwnd, &window);
         x = window.left + 24; y = window.top + 48;
@@ -1663,20 +1781,26 @@ static void show_scale_menu(HWND hwnd, LPARAM lp) {
         case IDM_SCALE_150: apply_ui_scale(150); break;
         case IDM_SCALE_200: apply_ui_scale(200); break;
         case IDM_ALLOW_DUPLICATES: g_allowDuplicates = !g_allowDuplicates; break;
+        case IDM_DIAGNOSTICS:
+            if (g_logFile) close_log();
+            else if (!open_log(hwnd))
+                MessageBoxW(hwnd, L"Could not create the log in the temporary folder.", APP_NAME, MB_ICONERROR | MB_OK);
+            break;
         case IDM_VOLUME_KEYS:
             if (g_volumeKeyThread) stop_volume_keys();
             else if (!start_volume_keys())
                 MessageBoxW(hwnd, L"Could not enable the keyboard volume keys.", APP_NAME, MB_ICONERROR | MB_OK);
             break;
         case IDM_OUTPUT_DEFAULT:
-            if (!g_outputIsDefault && !switch_audio_output(TRUE, NULL, FALSE))
+            if (g_output == OUTPUT_FALLBACK) g_output = OUTPUT_DEFAULT;
+            if ((g_output == OUTPUT_SELECTED || !g_engineReady) && !switch_audio_output(NULL, FALSE))
                 MessageBoxW(hwnd, L"Could not switch to the Windows default audio output.", APP_NAME, MB_ICONERROR | MB_OK);
             break;
         default:
             if (command >= IDM_OUTPUT_DEVICE_BASE && command < IDM_OUTPUT_DEVICE_BASE + g_menuOutputCount) {
                 int deviceIndex = command - IDM_OUTPUT_DEVICE_BASE;
-                if ((g_outputIsDefault || !ma_device_id_equal(&g_outputDeviceId, &g_menuOutputIds[deviceIndex])) &&
-                    !switch_audio_output(FALSE, &g_menuOutputIds[deviceIndex], FALSE))
+                if ((g_output != OUTPUT_SELECTED || !ma_device_id_equal(&g_outputDeviceId, &g_menuOutputIds[deviceIndex])) &&
+                    !switch_audio_output(&g_menuOutputIds[deviceIndex], FALSE))
                     MessageBoxW(hwnd, L"Could not open the selected audio output.", APP_NAME, MB_ICONERROR | MB_OK);
             }
             break;
@@ -1777,10 +1901,25 @@ static LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             check_selected_output();
             update_audio_session();
             sync_app_volume_from_windows();
-            if (g_soundReady && !g_paused && g_repeatMode != REPEAT_SONG && ma_sound_at_end(&g_sound)) advance_next();
-            if (g_soundReady && !g_paused) {
+            if (g_playbackStatus == MEDIA_PLAYING && g_repeatMode != REPEAT_SONG && ma_sound_at_end(&g_sound)) advance_next();
+            if (g_playbackStatus == MEDIA_PLAYING) {
                 invalidate_player_rect(g_seekRect);
                 invalidate_player_rect(g_timeRect);
+            }
+            return 0;
+        case WM_MYAMP_AUDIO_LOG:
+            switch (wp) {
+                case ma_device_notification_type_stopped: log_event("Audio device stopped"); break;
+                case ma_device_notification_type_rerouted: log_event("Audio output rerouted"); break;
+                case ma_device_notification_type_started: log_event("Audio device started"); break;
+            }
+            return 0;
+        case WM_MYAMP_MEDIA_BUTTON:
+            switch (wp) {
+                case MEDIA_PLAY: if (g_playbackStatus != MEDIA_PLAYING) play_pause(); break;
+                case MEDIA_PAUSE: if (g_playbackStatus == MEDIA_PLAYING) play_pause(); break;
+                case MEDIA_NEXT: next_button(); break;
+                case MEDIA_PREVIOUS: previous_button(); break;
             }
             return 0;
         case WM_MYAMP_VOLUME_KEY:
@@ -1846,6 +1985,8 @@ static LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            if (g_logFile) close_log();
+            media_controls_close();
             stop_volume_keys();
             KillTimer(hwnd, PLAYER_TIMER);
             if (g_playerFont) { DeleteObject(g_playerFont); g_playerFont = NULL; }
@@ -2335,9 +2476,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd, int show) {
         if (g_comReady) CoUninitialize();
         return 1;
     }
-    g_engineReady = TRUE;
-    bind_audio_session_volume();
-    apply_app_volume();
     g_playerWindow = CreateWindowExW(WS_EX_APPWINDOW, L"MyAmpPlayer", APP_TITLE,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 570, 327, NULL, NULL, instance, NULL);

@@ -41,7 +41,7 @@ try {
     & $ZigPath rc /fo $resourcePath 'src\myamp.rc'
     if ($LASTEXITCODE -ne 0) { throw "Zig resource compiler failed with exit code $LASTEXITCODE." }
     & $ZigPath cc -target x86-windows-gnu -std=c11 -O2 -s -municode `
-        '-Wl,--subsystem,windows' '-Wl,--gc-sections' -Ivendor $sourcePath $resourcePath -o $outputPath `
+        '-Wl,--subsystem,windows' '-Wl,--gc-sections' -Ivendor $sourcePath 'src\media_controls.c' $resourcePath -o $outputPath `
         -luser32 -lgdi32 -lshell32 -lcomctl32 -lole32 -luuid -lwinmm -lavrt -static
     if ($LASTEXITCODE -ne 0) { throw "Zig failed with exit code $LASTEXITCODE." }
 } finally {
